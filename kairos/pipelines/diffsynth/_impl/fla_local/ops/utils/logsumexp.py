@@ -6,7 +6,7 @@ import triton
 import triton.language as tl
 
 from kairos.pipelines.diffsynth._impl.fla_local.ops.utils.op import exp, log
-from kairos.pipelines.diffsynth._impl.fla_local.utils import autotune_cache_kwargs
+from kairos.pipelines.diffsynth._impl.fla_local.utils import is_amd, autotune_cache_kwargs
 
 
 @triton.heuristics({
@@ -15,7 +15,7 @@ from kairos.pipelines.diffsynth._impl.fla_local.utils import autotune_cache_kwar
 @triton.autotune(
     configs=[
         triton.Config({}, num_warps=num_warps)
-        for num_warps in [1, 2, 4, 8, 16, 32]
+        for num_warps in ([1, 2, 4, 8, 16] if is_amd else [1, 2, 4, 8, 16, 32])
     ],
     key=['D'],
     **autotune_cache_kwargs,

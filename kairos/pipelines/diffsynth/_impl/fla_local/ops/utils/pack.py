@@ -8,13 +8,13 @@ import triton
 import triton.language as tl
 
 from kairos.pipelines.diffsynth._impl.fla_local.ops.utils.index import prepare_lens
-from kairos.pipelines.diffsynth._impl.fla_local.utils import autotune_cache_kwargs, input_guard
+from kairos.pipelines.diffsynth._impl.fla_local.utils import is_amd, autotune_cache_kwargs, input_guard
 
 
 @triton.autotune(
     configs=[
         triton.Config({}, num_warps=num_warps)
-        for num_warps in [4, 8, 16, 32]
+        for num_warps in ([4, 8, 16] if is_amd else [4, 8, 16, 32])
     ],
     key=['D', 'PADDING_SIDE', 'PACK'],
     **autotune_cache_kwargs,

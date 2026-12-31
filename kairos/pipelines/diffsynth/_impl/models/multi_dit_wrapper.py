@@ -44,7 +44,9 @@ CUSTOM_DIT_D = dict(
 # compilation long enough for its peers to hit the process-group timeout.
 # Keep max-autotune as the default for compatibility, with a task-level escape
 # hatch for first-run compilation.
-_FLEX_COMPILE_MODE = os.environ.get("KAIROS_FLEX_COMPILE_MODE", "max-autotune").strip()
+# PyTorch 2.13 Inductor cudagraph_trees hits an input-deallocation invariant error under gradient checkpointing on HIP.
+_DEFAULT_FLEX_COMPILE_MODE = "max-autotune-no-cudagraphs" if getattr(torch.version, "hip", None) else "max-autotune"
+_FLEX_COMPILE_MODE = os.environ.get("KAIROS_FLEX_COMPILE_MODE", _DEFAULT_FLEX_COMPILE_MODE).strip()
 if _FLEX_COMPILE_MODE not in {"default", "max-autotune", "max-autotune-no-cudagraphs"}:
     raise ValueError(
         "KAIROS_FLEX_COMPILE_MODE must be default, max-autotune, "
@@ -177,13 +179,18 @@ def real_flash_attention(
             and torch.is_grad_enabled()
             and (q.requires_grad or k.requires_grad or v.requires_grad)
         )
+        _flex_fn = (
+            flex_attention
+            if torch.compiler.is_compiling()
+            else flex_attn_compiled
+        )
         if needs_short_backward:
-            x = flex_attn_compiled(
+            x = _flex_fn(
                 query=q, key=k, value=v, block_mask=ctx_mask,
                 kernel_options={"FORCE_USE_FLEX_ATTENTION": True},
             )
         else:
-            x = flex_attn_compiled(query=q, key=k, value=v, block_mask=ctx_mask)
+            x = _flex_fn(query=q, key=k, value=v, block_mask=ctx_mask)
         x = rearrange(x, "b n s d -> b s (n d)", n=num_heads)
         if not return_clone:
             return x
@@ -389,7 +396,7 @@ def real_dit_block_forward_get_qkv(
     x = tokens
 
     scale_msa, shift_msa, gate_msa, scale_mlp, shift_mlp, gate_mlp = (
-        block.modulation.to(dtype=t_mod.dtype, device=t_mod.device) + t_mod).chunk(6, dim=chunk_dim)
+        (block.modulation if (block.modulation.dtype == t_mod.dtype and block.modulation.device == t_mod.device) else block.modulation.to(dtype=t_mod.dtype, device=t_mod.device)) + t_mod).chunk(6, dim=chunk_dim)
     if has_seq:
         scale_msa, shift_msa, gate_msa, scale_mlp, shift_mlp, gate_mlp = (
             scale_msa.squeeze(2), shift_msa.squeeze(2), gate_msa.squeeze(2),
@@ -881,6 +888,18 @@ def video_time_modulation_per_sample(dit, first_frame_latents, latents, timestep
     return t_table[index], mod_table[index].unflatten(2, (6, dit.dim)), table[index]
 
 
+def _check_fps_values(fps, batch_size: int, item_label: str, value_label: str) -> torch.Tensor:
+    fps_check = fps if (isinstance(fps, torch.Tensor) and fps.is_cuda) else torch.as_tensor(fps, dtype=torch.float64)
+    fps_check = fps_check.reshape(-1)
+    if fps_check.numel() == 1:
+        fps_check = fps_check.expand(batch_size)
+    if fps_check.numel() != batch_size:
+        raise ValueError(f'Expected one {item_label} ({batch_size}), got {fps_check.numel()}')
+    if not bool(torch.isfinite(fps_check).all()) or not bool((fps_check > 0).all()):
+        raise ValueError(f'{value_label} must be finite and positive')
+    return fps_check
+
+
 def mot_pre_video_dit(
     dit,
     first_frame_latents,
@@ -940,20 +959,13 @@ def mot_pre_video_dit(
     # Note: fps == base_fps reproduces the integer path bit-for-bit.
     use_cached_temporal_freqs = fps is None
     if fps is not None:
-        fps = torch.as_tensor(fps, device=x.device, dtype=torch.float64).reshape(-1)
-        if fps.numel() == 1:
-            fps = fps.expand(x.shape[0])
-        if fps.numel() != x.shape[0]:
-            raise ValueError(
-                f'Expected one FPS value per video ({x.shape[0]}), got {fps.numel()}'
-            )
-        if not bool(torch.isfinite(fps).all()) or not bool((fps > 0).all()):
-            raise ValueError('FPS values must be finite and positive')
-        use_cached_temporal_freqs = bool((fps == float(base_fps)).all())
+        fps_check = _check_fps_values(fps, x.shape[0], 'FPS value per video', 'FPS values')
+        use_cached_temporal_freqs = bool((fps_check == float(base_fps)).all())
         if not use_cached_temporal_freqs:
+            fps_dev = fps_check.to(device=x.device, dtype=torch.float64)
             positions = torch.arange(
                 f, device=x.device, dtype=torch.float64
-            ).unsqueeze(0) * (float(base_fps) / fps).unsqueeze(1)
+            ).unsqueeze(0) * (float(base_fps) / fps_dev).unsqueeze(1)
             f_half = dit.freqs[0].shape[-1]
             f_freqs = freqs_cis_at_positions(2 * f_half, positions)
             freqs = torch.cat([
@@ -1053,21 +1065,15 @@ def mot_pre_action_dit(
             start_frame_offset=start_frame_offset,
         )
     elif fps is not None:
-        fps = torch.as_tensor(fps, device=tokens.device, dtype=torch.float64).reshape(-1)
-        if fps.numel() == 1:
-            fps = fps.expand(tokens.shape[0])
-        if fps.numel() != tokens.shape[0]:
-            raise ValueError(
-                f'Expected one action FPS value per batch item ({tokens.shape[0]}), '
-                f'got {fps.numel()}'
-            )
-        if not bool(torch.isfinite(fps).all()) or not bool((fps > 0).all()):
-            raise ValueError('Action FPS values must be finite and positive')
-        use_cached_action_freqs = bool((fps == float(base_fps)).all())
+        fps_check = _check_fps_values(
+            fps, tokens.shape[0], 'action FPS value per batch item', 'Action FPS values'
+        )
+        use_cached_action_freqs = bool((fps_check == float(base_fps)).all())
         if not use_cached_action_freqs:
+            fps_dev = fps_check.to(device=tokens.device, dtype=torch.float64)
             positions = torch.arange(
                 seq_len, device=tokens.device, dtype=torch.float64
-            ).unsqueeze(0) * (float(base_fps) / fps).unsqueeze(1)
+            ).unsqueeze(0) * (float(base_fps) / fps_dev).unsqueeze(1)
             f_half = dit.freqs.shape[-1]
             f_freqs = freqs_cis_at_positions(2 * f_half, positions)
             freqs = f_freqs.view(tokens.shape[0], seq_len, 1, -1)
@@ -1152,6 +1158,18 @@ def mot_post_action_dit(dit, action_tokens, action_pre):
 
 # ***************************
 # mot_blocks forward
+
+
+_COMPILED_LAYER_CACHE = {}
+
+
+def _get_compiled_layer_fn(dit_d, layer_idx, compile_mode):
+    key = (id(dit_d.get("video")), id(dit_d.get("action")), layer_idx, compile_mode)
+    fn = _COMPILED_LAYER_CACHE.get(key)
+    if fn is None:
+        fn = torch.compile(_forward_one_layer, dynamic=False, mode=compile_mode)
+        _COMPILED_LAYER_CACHE[key] = fn
+    return fn
 
 
 def forward_one_layer(
@@ -1442,8 +1460,9 @@ def _forward_one_layer(
                             use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
                             attn_method=attn_method,
                         )
-                        from kairos.commons.trainers.joint_modes.numerical_health import trace_action_attention
-                        trace_action_attention(q, k, v, attn_out, layer=layer_idx, num_heads=num_heads)
+                        if os.environ.get("KAIROS_TRACE_ACTION_NUMERICS") == "1":
+                            from kairos.commons.trainers.joint_modes.numerical_health import trace_action_attention
+                            trace_action_attention(q, k, v, attn_out, layer=layer_idx, num_heads=num_heads)
                     else:
                         # action forward using video cache, action is FA, (SWA is for placeholder)
                         sub_mask, _ = attention_mask_d["action_with_video_cache@SWA"] if 'action_with_video_cache@SWA' in attention_mask_d else attention_mask_d["action_with_video_cache@FA"]
@@ -1586,8 +1605,36 @@ def mot_dit_blocks_forward(
 
     kv_cache = defaultdict(list)
 
+    compile_layers = (
+        getattr(torch.version, 'hip', None) is not None
+        and not return_kv_cache
+        and len(input_kv_cache) == 0
+    )
+    if compile_layers:
+        freqs_d = {
+            k: (torch.view_as_real(v.contiguous()) if isinstance(v, torch.Tensor) and v.is_complex() else v)
+            for k, v in freqs_d.items()
+        }
+        t_mod_d = {
+            k: (
+                v.expand(embed_d[k].shape[0], -1, -1, -1).contiguous()
+                if (isinstance(v, torch.Tensor) and v.dim() == 4 and v.shape[0] == 1 and k in embed_d and embed_d[k].shape[0] > 1)
+                else v
+            )
+            for k, v in t_mod_d.items()
+        }
+    compile_mode = 'default'
+
+    ckpt_layers_env = os.environ.get('KAIROS_GRAD_CKPT_LAYERS', '')
+    ckpt_layers = int(ckpt_layers_env) if ckpt_layers_env else num_layers
     for layer_idx in range(num_layers):
-        tokens_all, kv_cache = forward_one_layer(
+        layer_use_ckpt = bool(use_gradient_checkpointing) and (layer_idx < ckpt_layers)
+        fn = forward_one_layer
+        extra = {'gradient_checkpointing_level': gradient_checkpointing_level}
+        if compile_layers and not layer_use_ckpt:
+            fn = _get_compiled_layer_fn(dit_d, layer_idx, compile_mode)
+            extra = {}
+        tokens_all, kv_cache = fn(
             layer_idx=layer_idx,
             dit_d=dit_d,
             available_dits=available_dits,
@@ -1601,9 +1648,9 @@ def mot_dit_blocks_forward(
             input_kv_cache=input_kv_cache,
             return_kv_cache=return_kv_cache,
             kv_cache=kv_cache,
-            use_gradient_checkpointing=use_gradient_checkpointing,
-            use_gradient_checkpointing_offload=use_gradient_checkpointing_offload,
-            gradient_checkpointing_level=gradient_checkpointing_level,
+            use_gradient_checkpointing=layer_use_ckpt,
+            use_gradient_checkpointing_offload=bool(use_gradient_checkpointing_offload) and layer_use_ckpt,
+            **extra,
             attn_method=attn_method,
             action_domain=action_domain,
         )

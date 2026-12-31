@@ -7,10 +7,10 @@ deepspeed_config:
     stage: 1
     overlap_comm: true
     contiguous_gradients: true
-    reduce_bucket_size: 50000000
-    allgather_bucket_size: 50000000
+    reduce_bucket_size: 200000000
+    allgather_bucket_size: 200000000
     prefetch_bucket_size: 50000000
-    zero_reduce_scatter: true
+    reduce_scatter: true
   activation_checkpointing:
     partition_activations: true
     cpu_checkpointing: false

@@ -11,7 +11,8 @@ import torch
 
 
 def _batch_values(value, *, name, batch_size, device, positive=False):
-    value = torch.as_tensor(value, dtype=torch.float64, device=device)
+    is_cuda = isinstance(value, torch.Tensor) and value.is_cuda
+    value = torch.as_tensor(value, dtype=torch.float64, device=device if is_cuda else None)
     if value.ndim > 1 or value.numel() not in (1, batch_size):
         raise ValueError(f'{name} must be a scalar or [B] with B={batch_size}')
     value = value.reshape(-1).expand(batch_size)
@@ -19,7 +20,7 @@ def _batch_values(value, *, name, batch_size, device, positive=False):
         raise ValueError(f'{name} must be finite')
     if positive and not bool((value > 0).all()):
         raise ValueError(f'{name} must be positive')
-    return value
+    return value if is_cuda else value.to(device=device)
 
 
 def build_action_physical_rope(

@@ -1,4 +1,5 @@
 import importlib
+import os
 import numbers
 
 import torch
@@ -17,6 +18,27 @@ _TP_GROUP_CTX = threading.local()
 
 
 # PyTorch supports `torch.library.custom_op` since 2.4.0.
+_HAS_MEMORY_EFFICIENT_BWD = None
+
+
+def _supports_memory_efficient_bwd() -> bool:
+    global _HAS_MEMORY_EFFICIENT_BWD
+    if _HAS_MEMORY_EFFICIENT_BWD is None:
+        # HCU apex 1.7.0 fused_layer_norm_cuda backward ops omit the trailing memory_efficient arg.
+        import apex.normalization.fused_layer_norm as _orig
+        import inspect
+        _HAS_MEMORY_EFFICIENT_BWD = "memory_efficient" in inspect.signature(_orig.FusedRMSNormAffineFunction.forward).parameters
+    return _HAS_MEMORY_EFFICIENT_BWD
+
+
+def _call_bwd(fn, *args, memory_efficient: bool = False):
+    if _supports_memory_efficient_bwd():
+        return fn(*args, memory_efficient)
+    if memory_efficient:
+        raise RuntimeError("memory_efficient=True is not supported by this apex fused_layer_norm_cuda build")
+    return fn(*args)
+
+
 def supports_custom_op() -> bool:
     return hasattr(torch.library, "custom_op")
 
@@ -63,9 +85,11 @@ class FusedLayerNormAffineFunction(torch.autograd.Function):
     def backward(ctx, grad_output):
         input_or_output, weight_, bias_, mean, invvar = ctx.saved_tensors
         grad_input = grad_weight = grad_bias = None
-        grad_input, grad_weight, grad_bias = fused_layer_norm_cuda.backward_affine(
+        grad_input, grad_weight, grad_bias = _call_bwd(
+            fused_layer_norm_cuda.backward_affine,
             grad_output.contiguous(), mean, invvar, input_or_output,
-            ctx.normalized_shape, weight_, bias_, ctx.eps, ctx.memory_efficient
+            ctx.normalized_shape, weight_, bias_, ctx.eps,
+            memory_efficient=ctx.memory_efficient,
         )
         return grad_input, grad_weight, grad_bias, None, None, None
 
@@ -129,7 +153,8 @@ if supports_custom_op():
         eps: float,
         memory_efficient: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        grad_input, grad_weight, grad_bias = fused_layer_norm_cuda.backward_affine(
+        grad_input, grad_weight, grad_bias = _call_bwd(
+            fused_layer_norm_cuda.backward_affine,
             grad_output.contiguous(),
             mean,
             invvar,
@@ -138,7 +163,7 @@ if supports_custom_op():
             weight,
             bias,
             eps,
-            memory_efficient,
+            memory_efficient=memory_efficient,
         )
         return grad_input, grad_weight, grad_bias
 
@@ -218,9 +243,11 @@ class FusedRMSNormAffineFunction(torch.autograd.Function):
     def backward(ctx, grad_output):
         input_or_output, weight_, invvar = ctx.saved_tensors
         grad_input = grad_weight = None
-        grad_input, grad_weight = fused_layer_norm_cuda.rms_backward_affine(
-           grad_output.contiguous(), invvar, input_or_output,
-           ctx.normalized_shape, weight_, ctx.eps, ctx.memory_efficient
+        grad_input, grad_weight = _call_bwd(
+            fused_layer_norm_cuda.rms_backward_affine,
+            grad_output.contiguous(), invvar, input_or_output,
+            ctx.normalized_shape, weight_, ctx.eps,
+            memory_efficient=ctx.memory_efficient,
         )
         return grad_input, grad_weight, None, None, None
 
@@ -285,14 +312,15 @@ if supports_custom_op():
         eps: float,
         memory_efficient: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        grad_input, grad_weight = fused_layer_norm_cuda.rms_backward_affine(
+        grad_input, grad_weight = _call_bwd(
+            fused_layer_norm_cuda.rms_backward_affine,
             grad_output.contiguous(),
             invvar,
             input_or_output,
             normalized_shape,
             weight,
             eps,
-            memory_efficient,
+            memory_efficient=memory_efficient,
         )
         return grad_input, grad_weight
 
@@ -423,9 +451,11 @@ class FusedLayerNormFunction(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output):
         input_or_output, mean, invvar = ctx.saved_tensors
-        grad_input = fused_layer_norm_cuda.backward(
+        grad_input = _call_bwd(
+            fused_layer_norm_cuda.backward,
             grad_output.contiguous(), mean, invvar, input_or_output,
-            ctx.normalized_shape, ctx.eps, ctx.memory_efficient
+            ctx.normalized_shape, ctx.eps,
+            memory_efficient=ctx.memory_efficient,
         )
         return grad_input, None, None, None
 
@@ -479,14 +509,15 @@ if supports_custom_op():
         eps: float,
         memory_efficient: bool = False,
     ) -> torch.Tensor:
-        grad_input = fused_layer_norm_cuda.backward(
+        grad_input = _call_bwd(
+            fused_layer_norm_cuda.backward,
             grad_output.contiguous(),
             mean,
             invvar,
             input_or_output,
             normalized_shape,
             eps,
-            memory_efficient,
+            memory_efficient=memory_efficient,
         )
         return grad_input
 
@@ -555,9 +586,11 @@ class FusedRMSNormFunction(torch.autograd.Function):
     def backward(ctx, grad_output):
         input_or_output, invvar = ctx.saved_tensors
         grad_input = None
-        grad_input = fused_layer_norm_cuda.rms_backward(
+        grad_input = _call_bwd(
+            fused_layer_norm_cuda.rms_backward,
             grad_output.contiguous(), invvar, input_or_output,
-            ctx.normalized_shape, ctx.eps, ctx.memory_efficient
+            ctx.normalized_shape, ctx.eps,
+            memory_efficient=ctx.memory_efficient,
         )
         return grad_input, None, None, None
 
@@ -618,13 +651,14 @@ if supports_custom_op():
         eps: float,
         memory_efficient: bool = False,
     ) -> torch.Tensor:
-        grad_input = fused_layer_norm_cuda.rms_backward(
+        grad_input = _call_bwd(
+            fused_layer_norm_cuda.rms_backward,
             grad_output.contiguous(),
             invvar,
             input_or_output,
             normalized_shape,
             eps,
-            memory_efficient,
+            memory_efficient=memory_efficient,
         )
         return grad_input
 
@@ -907,6 +941,11 @@ class FusedRMSNorm(torch.nn.Module):
             init.ones_(self.weight)
 
     def forward(self, input):
+        if input.is_cuda and self.tp_group is None:
+            w = self.weight
+            if w is not None and w.dtype != input.dtype:
+                w = w.to(dtype=input.dtype)
+            return F.rms_norm(input, self.normalized_shape, w, self.eps)
         if torch.jit.is_tracing() or torch.jit.is_scripting() or torch.compiler.is_compiling() or not input.is_cuda:
             return manual_rms_norm(input, self.normalized_shape, self.weight, self.eps)
 

@@ -616,6 +616,12 @@ class WanTrainingModule(DiffusionTrainingModule):
         for module in [self.pipe.dit, self.pipe.vae]:
             if module is not None:
                 module.to(memory_format=memory_format, **self.tensor_kwargs)
+        if getattr(self, 'exec_mode', 'train') == 'train' and getattr(self.pipe, 'vae', None) is not None and hasattr(self.pipe.vae, 'model'):
+            for _sub_name in ('decoder', 'conv2'):
+                _sub = getattr(self.pipe.vae.model, _sub_name, None)
+                if _sub is not None:
+                    _sub.to('cpu')
+            torch.cuda.empty_cache()
 
     def on_after_backward(self, iteration: int = 0) -> None:
         """Hook after loss.backward() is called.
@@ -876,17 +882,24 @@ class WanTrainingModule(DiffusionTrainingModule):
             print('!!!seed is manual set, only use in debug!!!')
 
         if not use_offloaded_feature:
-            inputs_shared['input_video'] =  data['video']
-            if isinstance(data["video"][0], list):
-                video_lens = [len(vi) for vi in data['video']]
-                num_frames = min(video_lens)
-                inputs_shared["height"] = data["video"][0][0].size[1]
-                inputs_shared["width"] = data["video"][0][0].size[0]
-                inputs_shared["num_frames"] = num_frames
+            if 'video' not in data and 'video_u8' in data:
+                _vu8 = data['video_u8']
+                inputs_shared['input_video'] = _vu8
+                inputs_shared["height"] = int(_vu8.shape[2])
+                inputs_shared["width"] = int(_vu8.shape[3])
+                inputs_shared["num_frames"] = int(_vu8.shape[1])
             else:
-                inputs_shared["height"] = data["video"][0].size[1]
-                inputs_shared["width"] = data["video"][0].size[0]
-                inputs_shared["num_frames"] = len(data["video"])
+                inputs_shared['input_video'] =  data['video']
+                if isinstance(data["video"][0], list):
+                    video_lens = [len(vi) for vi in data['video']]
+                    num_frames = min(video_lens)
+                    inputs_shared["height"] = data["video"][0][0].size[1]
+                    inputs_shared["width"] = data["video"][0][0].size[0]
+                    inputs_shared["num_frames"] = num_frames
+                else:
+                    inputs_shared["height"] = data["video"][0].size[1]
+                    inputs_shared["width"] = data["video"][0].size[0]
+                    inputs_shared["num_frames"] = len(data["video"])
         else:
             inputs_shared.update({
                 "batch_size" : len(data['feature_input_latents']),
@@ -904,6 +917,8 @@ class WanTrainingModule(DiffusionTrainingModule):
                 if extra_input == "input_image":
                     if data.get('wam_ar_input_image', None) is not None:
                         inputs_shared["input_image"] = data['wam_ar_input_image']
+                    elif 'video' not in data and 'video_u8' in data:
+                        inputs_shared["input_image"] = data['video_u8'][:, 0]
                     else:
                         inputs_shared["input_image"] = [video[0] for video in data['video']]
                 elif extra_input == "end_image":
@@ -950,12 +965,13 @@ class WanTrainingModule(DiffusionTrainingModule):
         # print('rank: {} cond: {}'.format(dist.get_rank(), cond))
 
         if not use_offloaded_feature:
-            batch_size = len(data['video'])
+            _vid_src = data['video'] if 'video' in data else data['video_u8']
+            batch_size = len(_vid_src)
             if cond in ['t2v', 'null2v']:
                 # remove extra input_image
                 del inputs_shared['input_image']
             elif cond in ['i2v', 'ti2v']:
-                if len(data['video'][0]) == 1:
+                if (int(_vid_src.shape[1]) if isinstance(_vid_src, torch.Tensor) else len(_vid_src[0])) == 1:
                     # image can only use t2v and null2v
                     cond = 't2v'
                     del inputs_shared['input_image']
@@ -1093,18 +1109,9 @@ class WanTrainingModule(DiffusionTrainingModule):
                 ) > 1:
                     raise KeyError(f'FPS-RoPE requires video batch key {fps_key!r} or \'video_fps\'')
             else:
-                video_fps = torch.as_tensor(
-                    video_fps, device=self.device, dtype=torch.float32
-                ).reshape(-1)
-                if video_fps.numel() != batch_size:
-                    raise ValueError(
-                        f'FPS-RoPE expected {batch_size} FPS values, got '
-                        f'{video_fps.numel()}'
-                    )
-                if not bool(torch.isfinite(video_fps).all()) or not bool(
-                    (video_fps > 0).all()
-                ):
-                    raise ValueError('FPS-RoPE values must be finite and positive')
+                video_fps = self._validate_cpu_fps(
+                    video_fps, batch_size, 'FPS-RoPE', device=self.device
+                )
                 extra_d['fps'] = video_fps
                 extra_d['fps_rope_base_fps'] = float(
                     self.fps_rope_cfg.get('base_fps', 16.0)
@@ -1133,20 +1140,9 @@ class WanTrainingModule(DiffusionTrainingModule):
                         f'{fallback_key!r}'
                     )
             else:
-                action_fps = torch.as_tensor(
-                    action_fps_raw, device=self.device, dtype=torch.float32
-                ).reshape(-1)
-                if action_fps.numel() != batch_size:
-                    raise ValueError(
-                        f'Action FPS-RoPE expected {batch_size} FPS values, got '
-                        f'{action_fps.numel()}'
-                    )
-                if not bool(torch.isfinite(action_fps).all()) or not bool(
-                    (action_fps > 0).all()
-                ):
-                    raise ValueError(
-                        'Action FPS-RoPE values must be finite and positive'
-                    )
+                action_fps = self._validate_cpu_fps(
+                    action_fps_raw, batch_size, 'Action FPS-RoPE', device=self.device
+                )
                 extra_d['action_fps'] = action_fps
                 extra_d['action_fps_rope_base_fps'] = float(
                     self.fps_rope_cfg.get('action_base_fps', 30.0)
@@ -1182,6 +1178,19 @@ class WanTrainingModule(DiffusionTrainingModule):
             extra_d['restrict_history_query_to_history'] = per_mode[training_mode]
 
         return {**inputs_shared, **inputs_posi, **extra_d}
+
+    @staticmethod
+    def _validate_cpu_fps(raw, batch_size: int, label: str, device=None) -> torch.Tensor:
+        # Validate on CPU before any device copy so host never stalls waiting on VAE/GPU queue.
+        t = torch.as_tensor(raw, dtype=torch.float32)
+        if t.is_cuda:
+            t = t.detach().cpu()
+        t = t.reshape(-1)
+        if t.numel() != batch_size:
+            raise ValueError(f'{label} expected {batch_size} FPS values, got {t.numel()}')
+        if not bool(torch.isfinite(t).all()) or not bool((t > 0).all()):
+            raise ValueError(f'{label} values must be finite and positive')
+        return t
 
     @staticmethod
     def _fps_values_for_log(tensor_or_scalar) -> list[float]:
@@ -1270,13 +1279,42 @@ class WanTrainingModule(DiffusionTrainingModule):
         # debug code
         # *********************************************
         device = torch.cuda.current_device()
-        data = {k: v.to(device) if isinstance(v,torch.Tensor) else v for k,v in data.items()}
+        _cpu_meta_keys = ('vae_input_fps', 'video_fps', 'action_input_fps', 'action_start_frame_offset', 'co_latent_valid')
+        _v_u8 = data.get('video_u8', None)
+        _v_u8_gpu = None
+        if isinstance(_v_u8, torch.Tensor) and not _v_u8.is_cuda:
+            _pin = getattr(self, '_static_pin_video_u8', None)
+            if _pin is None or _pin.shape != _v_u8.shape or _pin.dtype != _v_u8.dtype:
+                _pin = torch.empty(_v_u8.shape, dtype=_v_u8.dtype, pin_memory=True)
+                self._static_pin_video_u8 = _pin
+            _pin.copy_(_v_u8)
+            _v_u8_gpu = _pin.to(device, non_blocking=True)
+        data = {
+            k: (
+                _v_u8_gpu
+                if (k == 'video_u8' and _v_u8_gpu is not None)
+                else (v.to(device, non_blocking=True) if (isinstance(v, torch.Tensor) and k not in _cpu_meta_keys) else v)
+            )
+            for k, v in data.items()
+        }
+        self.pipe._co_valid_async = None
+        if data.get('co_latent_valid', None) is not None and data.get('co_latent_action', None) is not None:
+            if torch.distributed.is_available() and torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+                _cv = torch.as_tensor(data['co_latent_valid']).reshape(-1).bool()
+                if not _cv.is_cuda:
+                    from kairos.commons.hcu_fast_ops import cpu_allreduce_sum_scalar_async
+                    self.pipe._co_valid_async = cpu_allreduce_sum_scalar_async(float(_cv.sum().item()))
+        self.pipe._fast_video_u8 = data.get('video_u8', None)
+        self.pipe._fast_video_u8_first_frame_ok = (self.pipe._fast_video_u8 is not None and data.get('wam_ar_input_image', None) is None)
 
         if hasattr(self.pipe,'use_offloaded_feature') and self.pipe.use_offloaded_feature:
             BS = len(data['feature_input_latents'])
             L = data['num_frames']
             W = data['width']
             H = data['height']
+            curr_bucket = [BS, H, W, L]
+        elif 'video' not in data and 'video_u8' in data:
+            BS, L, H, W = data['video_u8'].shape[:4]
             curr_bucket = [BS, H, W, L]
         else:
             BS = len(data['video'])

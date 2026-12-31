@@ -146,7 +146,7 @@ def causal_conv1d_fwd_kernel(
     configs=[
         triton.Config({'BD': BD}, num_warps=num_warps)
         for BD in [16, 32, 64, 128]
-        for num_warps in [4, 8, 16, 32]
+        for num_warps in ([4, 8, 16] if is_amd else [4, 8, 16, 32])
     ],
     key=['D', 'W', 'NB'],
     **autotune_cache_kwargs,

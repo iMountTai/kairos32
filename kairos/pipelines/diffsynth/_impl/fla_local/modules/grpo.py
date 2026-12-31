@@ -139,7 +139,7 @@ def grpo_fwd_kernel(
 @triton.autotune(
     configs=[
         triton.Config({},  num_warps=NUM_WARPS, num_stages=NUM_STAGES)
-        for NUM_WARPS in [32]
+        for NUM_WARPS in ([16] if is_amd else [32])
         for NUM_STAGES in [4]
     ],
     key=['B', 'N'],

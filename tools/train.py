@@ -20,13 +20,17 @@ import argparse
 import gc
 import os
 import re
+import shutil
 import time
+from collections import deque
 from copy import deepcopy
 from datetime import datetime
 
 import numpy as np
 import torch
 import torch.distributed as dist
+from kairos.commons.hcu_fast_ops import install as _install_hcu_fast_ops
+_install_hcu_fast_ops()
 from accelerate import Accelerator
 from accelerate.utils import DistributedDataParallelKwargs
 from megatron.core import parallel_state
@@ -55,6 +59,14 @@ def _collate_value(values, key):
         raise RuntimeError(f'cannot collate key {key!r}; first values: {shapes}') from exc
 
 
+def _dataloader_worker_init(worker_id):
+    try:
+        os.nice(10)
+    except Exception:
+        pass
+    torch.set_num_threads(1)
+
+
 def collate_samples(samples):
     """Batch a list of samples. Videos (lists of PIL images) and prompts stay lists."""
     samples, action_bucket_key = prepare_action_collation(samples)
@@ -69,6 +81,11 @@ def collate_samples(samples):
                 raise ValueError(f'{key} differs inside one batch')
             res[key] = res[key][0]
             passthrough.add(key)
+    if 'video' in res:
+        from kairos.commons.hcu_vlm_fast import try_stack_video_u8
+        try_stack_video_u8(res)
+        if 'video_u8' in res:
+            passthrough.add('video_u8')
     for key in list(res):
         if key in passthrough:
             continue
@@ -91,6 +108,57 @@ def latest_state_step(work_dir):
     steps = [int(m.group(1)) for name in os.listdir(work_dir)
              if (m := re.fullmatch(r'step-(\d+)', name)) and os.path.isdir(os.path.join(work_dir, name))]
     return max(steps) if steps else None
+
+
+def _prune_old_opt_dirs(work_dir, accelerator, keep_latest: int):
+    """Keep only the newest ``keep_latest`` optimizer state directories ``step-N/``."""
+    if keep_latest <= 0:
+        return
+    accelerator.wait_for_everyone()
+    if accelerator.is_main_process:
+        opt_steps = sorted(
+            (int(m.group(1)), os.path.join(work_dir, name))
+            for name in os.listdir(work_dir)
+            if (m := re.fullmatch(r'step-(\d+)', name)) and os.path.isdir(os.path.join(work_dir, name))
+        )
+        for step_num, path in opt_steps[:-keep_latest]:
+            shutil.rmtree(path, ignore_errors=False)
+            print(f'[disk-guard] pruned old optimizer state dir step-{step_num}/', flush=True)
+    accelerator.wait_for_everyone()
+
+
+def _ensure_free_disk_before_save(work_dir, accelerator, min_free_gb: float, milestone_mod: int = 5000):
+    """Before writing a checkpoint, prune oldest non-milestone weights if free space is below ``min_free_gb``."""
+    if min_free_gb <= 0:
+        return
+    accelerator.wait_for_everyone()
+    if accelerator.is_main_process:
+        free_gb = shutil.disk_usage(work_dir).free / (1024 ** 3)
+        if free_gb < min_free_gb:
+            steps = sorted({
+                int(m.group(1))
+                for name in os.listdir(work_dir)
+                if (m := re.fullmatch(r'step-(\d+)(?:-ema(?:-gpu)?)?\.safetensors', name))
+            })
+            # Always keep newest step, milestones, and any step with a saved optimizer state dir
+            keep_recent = set(steps[-1:])
+            for step_num in steps:
+                if free_gb >= min_free_gb:
+                    break
+                if step_num in keep_recent or (milestone_mod > 0 and step_num % milestone_mod == 0):
+                    continue
+                if os.path.isdir(os.path.join(work_dir, f'step-{step_num}')):
+                    continue
+                removed = []
+                for fname in (f'step-{step_num}.safetensors', f'step-{step_num}-ema.safetensors', f'step-{step_num}-ema-gpu.safetensors'):
+                    fpath = os.path.join(work_dir, fname)
+                    if os.path.isfile(fpath):
+                        os.remove(fpath)
+                        removed.append(fname)
+                free_gb = shutil.disk_usage(work_dir).free / (1024 ** 3)
+                if removed:
+                    print(f'[disk-guard] pruned {removed} -> free={free_gb:.1f} GiB', flush=True)
+    accelerator.wait_for_everyone()
 
 
 def parse_args():
@@ -134,7 +202,9 @@ def main():
     if sampler_type not in samplers:
         raise ValueError(f'unsupported sampler {sampler_type}; use one of {sorted(samplers)}')
     sampler = samplers[sampler_type](dataset=dataset, num_replicas=world_size, rank=rank, **sampler_cfg)
-    dataloader = DataLoader(dataset, sampler=sampler, collate_fn=collate_samples, **dl_cfg)
+    if getattr(torch.version, 'hip', None) is not None:
+        dl_cfg['pin_memory'] = False
+    dataloader = DataLoader(dataset, sampler=sampler, collate_fn=collate_samples, worker_init_fn=_dataloader_worker_init, **dl_cfg)
 
     # ------------------------------------------------------------------ model
     pipeline = build_model_pipeline(cfg.pipeline)
@@ -142,6 +212,8 @@ def main():
     optim_cfg = dict(tcfg.optimizer)
     if optim_cfg.pop('type', 'AdamW') != 'AdamW':
         raise ValueError('only AdamW is supported')
+    if torch.cuda.is_available() and 'fused' not in optim_cfg:
+        optim_cfg['fused'] = True
     optimizer = torch.optim.AdamW(model.trainable_modules(), **optim_cfg)
     # A scheduler prepared by accelerate advances num_processes times per optimizer step,
     # so the warm-up length (given in optimizer steps) is scaled the same way.
@@ -149,11 +221,55 @@ def main():
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=lambda s: warmup_lr_fn(s, warmup))
 
     micro = tcfg.get('overide_train_micro_batch_size_per_gpu', 0)
-    if micro and accelerator.state.deepspeed_plugin is not None:
-        accelerator.state.deepspeed_plugin.deepspeed_config['train_micro_batch_size_per_gpu'] = micro
+    ds_plugin = accelerator.state.deepspeed_plugin
+    if ds_plugin is not None:
+        if micro:
+            ds_plugin.deepspeed_config['train_micro_batch_size_per_gpu'] = micro
+        zo = ds_plugin.deepspeed_config.setdefault('zero_optimization', {})
+        zero_stage_env = os.environ.get('KAIROS_ZERO_STAGE', '').strip()
+        if zero_stage_env:
+            if zero_stage_env not in ('1', '2'):
+                raise ValueError('KAIROS_ZERO_STAGE must be 1 or 2')
+            zo['stage'] = ds_plugin.zero_stage = int(zero_stage_env)
+        else:
+            zo['stage'] = zo.get('stage', 1) or 1
+        if int(zo['stage']) >= 2:
+            accelerator.gradient_state.plugin_kwargs['sync_each_batch'] = True
+        if getattr(torch.version, 'hip', None) is not None:
+            zo['overlap_comm'] = True
+            zo['contiguous_gradients'] = False
+            zo['reduce_scatter'] = True
+            zo['allgather_partitions'] = True
+            zo['reduce_bucket_size'] = 100_000_000
+            zo['allgather_bucket_size'] = 5_000_000_000
     if model.zero3_training:
         raise ValueError('ZeRO-3 is not supported by this trainer; use configs/accelerate/zero1.yaml')
+    if hasattr(model, 'pipe'):
+        model.pipe._defer_loss_print = True
     model, optimizer, scheduler = accelerator.prepare(model, optimizer, scheduler)
+    zero_stage_val = (
+        int(ds_plugin.deepspeed_config.get('zero_optimization', {}).get('stage', 1))
+        if ds_plugin is not None
+        else 1
+    )
+    opt_inner = getattr(optimizer, 'optimizer', optimizer)
+    if hasattr(opt_inner, 'overlap_comm'):
+        accelerator.print(
+            f'[ZeRO-{zero_stage_val}] overlap_comm={opt_inner.overlap_comm} '
+            f'contiguous_gradients={opt_inner.contiguous_gradients} '
+            f'reduce_scatter={opt_inner.reduce_scatter} '
+            f'reduce_bucket_size={opt_inner.reduce_bucket_size} '
+            f'allgather_bucket_size={opt_inner.allgather_bucket_size} '
+            f'reduction_stream={opt_inner.reduction_stream} '
+            f'comm_dtype={getattr(opt_inner, "communication_data_type", None)}'
+        )
+    if hasattr(opt_inner, 'reduction_stream') and opt_inner.reduction_stream is not None:
+        from kairos.commons.hcu_fast_ops import register_reduction_stream
+        register_reduction_stream(opt_inner.reduction_stream)
+    if getattr(torch.version, 'hip', None) is not None:
+        _ds_eng = getattr(model, 'tput_timer', None)
+        if _ds_eng is not None and hasattr(_ds_eng, 'config') and hasattr(_ds_eng.config, 'synchronized'):
+            _ds_eng.config.synchronized = False
 
     use_ema = tcfg.get('use_ema', True)
     ema_decay = tcfg.get('ema_decay', 0.999)
@@ -167,13 +283,16 @@ def main():
     max_steps = tcfg.max_steps
 
     # ------------------------------------------------------------------ resume
+    grad_accum = max(1, int(accelerator.gradient_accumulation_steps or tcfg.get('gradient_accumulation_steps', 1)))
+    keep_latest_opt = int(os.environ.get('KAIROS_KEEP_LATEST_OPT_DIRS', '0'))
+    min_free_gb = float(os.environ.get('KAIROS_MIN_FREE_GB', '0'))
     start_epoch, skip_batches = 0, 0
     resume_step = latest_state_step(work_dir)
     if resume_step is not None:
         accelerator.print(f'resuming from {work_dir}/step-{resume_step}')
         accelerator.load_state(os.path.join(work_dir, f'step-{resume_step}'))
         model_logger.num_steps = resume_step
-        start_epoch, skip_batches = divmod(resume_step, len(dataloader))
+        start_epoch, skip_batches = divmod(resume_step * grad_accum, len(dataloader))
     ema_impl = tcfg.get('ema_impl', 'gpu_sharded')
     if ema_impl not in ('gpu_sharded', 'cpu'):
         raise ValueError(f"trainer_cfg.ema_impl must be 'gpu_sharded' or 'cpu', got {ema_impl!r}")
@@ -198,8 +317,13 @@ def main():
         dist.barrier()
 
     # ------------------------------------------------------------------ loop
-    accelerator.print('start training')
-    losses = []
+    defer_finite_check = (os.environ.get('KAIROS_DEFER_FINITE_CHECK', '0') == '1') and (grad_accum > 1)
+    accelerator.print(f'start training (grad_accum={grad_accum}, defer_finite_check={defer_finite_check})')
+    losses = deque(maxlen=1000)
+    accum_losses = []
+    step_finite = None
+    step_t0 = None
+    step_data_time = 0.0
     for epoch in range(start_epoch, 10 ** 9):
         if model_logger.num_steps >= max_steps:
             break
@@ -209,53 +333,100 @@ def main():
             loader = accelerator.skip_first_batches(dataloader, num_batches=skip_batches)
         t_data = time.time()
         for data in loader:
-            data_time = time.time() - t_data
+            if step_t0 is None:
+                step_t0 = t_data
+            step_data_time += time.time() - t_data
             with accelerator.accumulate(model):
-                t0 = time.time()
                 out, loss = model(data)
-                # every rank must take the same decision, otherwise the collectives deadlock
-                finite = torch.tensor(int(torch.isfinite(loss).all().item()), device=loss.device)
-                dist.all_reduce(finite, op=dist.ReduceOp.MIN)
-                if finite.item() == 0:
-                    accelerator.print('non-finite loss on at least one rank; all ranks skip this batch')
-                    optimizer.zero_grad(set_to_none=True)
-                    t_data = time.time()
-                    continue
-                gc.collect()
-                torch.cuda.empty_cache()
+                loss_det = loss.detach()
+                finite = torch.isfinite(loss_det).all()
+                step_finite = finite if step_finite is None else (step_finite & finite)
+                if not defer_finite_check or accelerator.sync_gradients:
+                    valid = step_finite.to(dtype=torch.int32)
+                    dist.all_reduce(valid, op=dist.ReduceOp.MIN)
+                    if not valid.item():
+                        if zero_stage_val >= 2 or defer_finite_check:
+                            # Partitioned or prior-microbatch gradients may already be tainted.
+                            raise FloatingPointError('non-finite loss on at least one rank')
+                        accelerator.print('non-finite loss on at least one rank; all ranks skip this batch')
+                        optimizer.zero_grad(set_to_none=True)
+                        step_t0, step_data_time, step_finite = None, 0.0, None
+                        accum_losses.clear()
+                        t_data = time.time()
+                        continue
                 accelerator.backward(loss)
-                grad_norm = 0.0
+                accum_losses.append(loss_det)
                 if accelerator.sync_gradients:
                     grad_norm = accelerator.clip_grad_norm_(model.parameters(), max_norm=float('inf'))
                     optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
                     if use_ema and ema_update_step > 0 and model_logger.num_steps % ema_update_step == 0:
                         if gpu_ema is not None:
-                            gpu_ema.update()
+                            from kairos.commons.hcu_fast_ops import run_on_async_allgather_stream
+                            run_on_async_allgather_stream(gpu_ema.update)
                         if accelerator.is_main_process and model_logger.ema_state_dict is not None:
+                            from kairos.commons.hcu_fast_ops import wait_pending_allgather
+                            wait_pending_allgather()
                             update_ema_state_dict_from_model_params(
                                 accelerator, model, model_logger, model_logger.ema_state_dict, decay=ema_decay)
-                model_logger.on_step_end(accelerator, model, save_steps, save_steps_opt)
-                if gpu_ema is not None and model_logger.num_steps % save_steps == 0:
-                    save_gpu_ema(gpu_ema, accelerator, work_dir, model_logger.num_steps, ema_check)
-                loss_mean = accelerator.gather_for_metrics(loss.detach()).mean().item()
-                losses = (losses + [loss_mean])[-1000:]
-                lr = scheduler.get_last_lr()[0]
-                if accelerator.sync_gradients:
+                    next_step = model_logger.num_steps + 1
+                    will_save_opt = save_steps_opt is not None and next_step % save_steps_opt == 0
+                    will_save_ckpt = will_save_opt or (save_steps is not None and next_step % save_steps == 0)
+                    if will_save_ckpt:
+                        from kairos.commons.hcu_fast_ops import wait_pending_allgather
+                        wait_pending_allgather()
+                    if will_save_ckpt and min_free_gb > 0:
+                        _ensure_free_disk_before_save(work_dir, accelerator, min_free_gb)
+                    model_logger.on_step_end(accelerator, model, save_steps, save_steps_opt)
+                    if gpu_ema is not None and model_logger.num_steps % save_steps == 0:
+                        save_gpu_ema(gpu_ema, accelerator, work_dir, model_logger.num_steps, ema_check)
+                    if will_save_opt and keep_latest_opt > 0:
+                        _prune_old_opt_dirs(work_dir, accelerator, keep_latest_opt)
+                    loss_t = torch.stack(accum_losses).float().mean()
+                    dist.all_reduce(loss_t, op=dist.ReduceOp.SUM)
+                    loss_mean = loss_t.item() / world_size
+                    accum_losses.clear()
+                    step_finite = None
+                    losses.append(loss_mean)
+                    avg_loss = sum(losses) / len(losses)
+                    lr = scheduler.get_last_lr()[0]
                     scheduler.step()
-                if accelerator.is_main_process:
-                    print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] step {model_logger.num_steps}/{max_steps} "
-                          f"loss {loss_mean:.4f} (avg {np.mean(losses):.4f}) lr {lr:.2e} "
-                          f"step {time.time() - t0:.2f}s data {data_time:.2f}s", flush=True)
-                    metric_logger.log_scalars({'train/loss': loss_mean, 'train/loss_smooth': float(np.mean(losses)),
-                                               'train/grad_norm': float(grad_norm), 'train/lr': lr},
-                                              step=model_logger.num_steps)
+                    if accelerator.is_main_process:
+                        _raw_pipe = getattr(accelerator.unwrap_model(model), 'pipe', None)
+                        if _raw_pipe is not None:
+                            _fn = getattr(_raw_pipe, '_pending_loss_log', None)
+                            if _fn is not None:
+                                _raw_pipe._pending_loss_log = None
+                                _fn()
+                        print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] step {model_logger.num_steps}/{max_steps} "
+                              f"loss {loss_mean:.4f} (avg {avg_loss:.4f}) gnorm {float(grad_norm):.2f} lr {lr:.2e} "
+                              f"step {time.time() - step_t0:.2f}s data {step_data_time:.2f}s", flush=True)
+                        metric_logger.log_scalars({'train/loss': loss_mean, 'train/loss_smooth': float(avg_loss),
+                                                   'train/grad_norm': float(grad_norm), 'train/lr': lr},
+                                                  step=model_logger.num_steps)
+                    step_t0 = None
+                    step_data_time = 0.0
             if model_logger.num_steps >= max_steps:
                 break
             t_data = time.time()
-    model_logger.on_training_end(accelerator, model, save_steps)
-    if gpu_ema is not None and model_logger.num_steps % save_steps != 0:
-        save_gpu_ema(gpu_ema, accelerator, work_dir, model_logger.num_steps, ema_check)
+    from kairos.commons.hcu_fast_ops import wait_pending_allgather
+    wait_pending_allgather()
+    if os.environ.get('KAIROS_SKIP_END_SAVE', '0') != '1':
+        model_logger.on_training_end(accelerator, model, save_steps)
+        if gpu_ema is not None and model_logger.num_steps % save_steps != 0:
+            save_gpu_ema(gpu_ema, accelerator, work_dir, model_logger.num_steps, ema_check)
+    if torch.cuda.is_available():
+        vram_info = dict(
+            rank=rank,
+            alloc_gib=torch.cuda.max_memory_allocated() / (1024 ** 3),
+            reserved_gib=torch.cuda.max_memory_reserved() / (1024 ** 3),
+        )
+        gathered = [None] * world_size if rank == 0 else None
+        dist.gather_object(vram_info, gathered, dst=0)
+        if rank == 0:
+            for item in gathered:
+                print(f"[VRAM] rank {item['rank']}: peak_alloc={item['alloc_gib']:.2f} GiB, "
+                      f"peak_reserved={item['reserved_gib']:.2f} GiB", flush=True)
     metric_logger.close()
 
 

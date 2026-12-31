@@ -6,13 +6,13 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from kairos.pipelines.diffsynth._impl.fla_local.utils import autotune_cache_kwargs, tensor_cache
+from kairos.pipelines.diffsynth._impl.fla_local.utils import is_amd, autotune_cache_kwargs, tensor_cache
 
 
 @triton.autotune(
     configs=[
         triton.Config({}, num_warps=num_warps)
-        for num_warps in [4, 8, 16, 32]
+        for num_warps in ([4, 8, 16] if is_amd else [4, 8, 16, 32])
     ],
     key=['B'],
     **autotune_cache_kwargs,

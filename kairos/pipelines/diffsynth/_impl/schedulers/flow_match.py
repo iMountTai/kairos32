@@ -29,10 +29,20 @@ class FlowMatchScheduler():
         self.exponential_shift_mu = exponential_shift_mu
         self.shift_terminal = shift_terminal
         self.training = True
+        self._device_cache = {}
         # self.set_timesteps(num_inference_steps)
 
 
     def set_timesteps(self, num_inference_steps=100, denoising_strength=1.0, training=False, shift=None, dynamic_shift_len=None, num_frames=1):
+        eff_shift = self.shift if (shift is None and not self.exponential_shift) else shift
+        sched_key = (
+            num_inference_steps, denoising_strength, training, eff_shift,
+            dynamic_shift_len, num_frames, self.exponential_shift,
+            self.shift_terminal, self.reverse_sigmas, self.inverse_timesteps,
+            self.extra_one_step, self.sigma_min, self.sigma_max, self.num_train_timesteps,
+        )
+        if getattr(self, "_last_schedule_key", None) == sched_key and hasattr(self, "timesteps"):
+            return
         if shift is not None:
             self.shift = shift
         sigma_start = self.sigma_min + (self.sigma_max - self.sigma_min) * denoising_strength
@@ -55,6 +65,7 @@ class FlowMatchScheduler():
         if self.reverse_sigmas:
             self.sigmas = 1 - self.sigmas
         self.timesteps = self.sigmas * self.num_train_timesteps
+        self._device_cache = {}
         if training:
             x = self.timesteps
             y = torch.exp(-2 * ((x - num_inference_steps / 2) / num_inference_steps) ** 2)
@@ -64,6 +75,7 @@ class FlowMatchScheduler():
             self.training = True
         else:
             self.training = False
+        self._last_schedule_key = sched_key
 
 
     def step(self, model_output, timestep, sample, to_final=False, **kwargs):
@@ -88,11 +100,33 @@ class FlowMatchScheduler():
         return model_output
     
     
+    def _get_schedule_on_device(self, device):
+        cache = getattr(self, "_device_cache", None)
+        if cache is None:
+            cache = {}
+            self._device_cache = cache
+        key = str(device)
+        entry = cache.get(key)
+        if entry is None:
+            weights = getattr(self, "linear_timesteps_weights", None)
+            entry = (
+                self.timesteps.to(device=device),
+                self.sigmas.to(device=device),
+                weights.to(device=device) if weights is not None else None,
+            )
+            cache[key] = entry
+        return entry
+
     def add_noise(self, original_samples, noise, timestep):
-        if isinstance(timestep, torch.Tensor):
-            timestep = timestep.cpu()
-        timestep_id = torch.argmin((self.timesteps - timestep).abs())
-        sigma = self.sigmas[timestep_id]
+        if isinstance(timestep, torch.Tensor) and timestep.device.type != "cpu":
+            timesteps_dev, sigmas_dev, _ = self._get_schedule_on_device(timestep.device)
+            timestep_id = torch.argmin((timesteps_dev - timestep).abs())
+            sigma = sigmas_dev.index_select(0, timestep_id.view(1)).squeeze(0).to(device=original_samples.device)
+        else:
+            if isinstance(timestep, torch.Tensor):
+                timestep = timestep.cpu()
+            timestep_id = torch.argmin((self.timesteps - timestep).abs())
+            sigma = self.sigmas[timestep_id]
         sample = (1 - sigma) * original_samples + sigma * noise
         return sample
     
@@ -103,6 +137,11 @@ class FlowMatchScheduler():
 
 
     def training_weight(self, timestep):
+        if isinstance(timestep, torch.Tensor):
+            timesteps_dev, _, weights_dev = self._get_schedule_on_device(timestep.device)
+            if weights_dev is not None:
+                timestep_id = torch.argmin((timesteps_dev - timestep).abs())
+                return weights_dev.index_select(0, timestep_id.view(1)).squeeze(0)
         timestep_id = torch.argmin((self.timesteps - timestep.to(self.timesteps.device)).abs())
         weights = self.linear_timesteps_weights[timestep_id]
         return weights

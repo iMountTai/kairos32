@@ -571,6 +571,10 @@ class WanVideoPipelineACE(BasePipeline):
             WanVideoUnit_TeaCache(),
             WanVideoUnit_CfgMerger(),
         ]
+        if getattr(torch.version, 'hip', None) is not None:
+            _iv = next(i for i, u in enumerate(self.units) if isinstance(u, WanVideoUnit_InputVideoEmbedder))
+            _ip = next(i for i, u in enumerate(self.units) if isinstance(u, WanVideoUnit_PromptEmbedder))
+            self.units.insert(_ip, self.units.pop(_iv))
         self.post_units = [
             WanVideoPostUnit_S2V(),
         ]
@@ -717,6 +721,7 @@ class WanVideoPipelineACE(BasePipeline):
         simple_wam_active = simple_wam['enabled'] and inputs.get("robot_action", None) is not None
         self._simple_wam_pure_step = None
         self._simple_wam_pure_mask = None
+        self._simple_wam_pure_mask_dev = None
         self._simple_wam_shared_timestep = None
         if simple_wam_active:
             # [sw-per-sample] Official Simple-WAM ('mixed'): one full-noise draw per sample.
@@ -728,12 +733,27 @@ class WanVideoPipelineACE(BasePipeline):
             elif bool(pure.any()):
                 self._simple_wam_pure_mask = pure
 
-        timestep = self.scheduler.timesteps[timestep_id].to(dtype=self.torch_dtype, device=self.device)
+        timesteps_dev, _, _ = self.scheduler._get_schedule_on_device(self.device)
+        timestep = timesteps_dev[int(timestep_id.item())].reshape(1).to(dtype=self.torch_dtype)
 
         if self._simple_wam_pure_mask is not None:
             # Mixed batch: drawn samples at the fully-noised endpoint, the rest at the shared timestep.
-            pure = self._simple_wam_pure_mask.to(self.device)
-            endpoint = self.scheduler.timesteps.max().reshape(1).to(dtype=self.torch_dtype, device=self.device)
+            pure_cpu = self._simple_wam_pure_mask
+            if pure_cpu.numel() <= 16:
+                cache = getattr(self, '_pure_mask_gpu_cache', None)
+                if cache is None:
+                    cache = {}
+                    self._pure_mask_gpu_cache = cache
+                key = (self.device, tuple(pure_cpu.tolist()))
+                pure = cache.get(key)
+                if pure is None:
+                    pure = torch.tensor(key[1], dtype=torch.bool, device=self.device)
+                    if len(cache) < 64:
+                        cache[key] = pure
+            else:
+                pure = pure_cpu.pin_memory().to(self.device, non_blocking=True)
+            self._simple_wam_pure_mask_dev = pure
+            endpoint = timesteps_dev.max().reshape(1).to(dtype=self.torch_dtype)
             self._simple_wam_shared_timestep = timestep
             inputs["latents"] = torch.where(
                 pure.view(-1, 1, 1, 1, 1),
@@ -776,7 +796,8 @@ class WanVideoPipelineACE(BasePipeline):
                     timestep_id_action = timestep_id
                 else:
                     timestep_id_action = torch.randint(min_timestep_boundary_action, max_timestep_boundary_action, (1,), generator=self.timestep_rng)
-                timestep_action = self.scheduler_action.timesteps[timestep_id_action].to(dtype=self.torch_dtype, device=self.device)
+                timesteps_act_dev, _, _ = self.scheduler_action._get_schedule_on_device(self.device)
+                timestep_action = timesteps_act_dev[int(timestep_id_action.item())].reshape(1).to(dtype=self.torch_dtype)
                 action_latents = self.scheduler_action.add_noise(inputs["robot_action"], inputs["noise_action"], timestep_action)
                 if self._uas_input_mask_enabled(inputs.get('action_domain')):
                     # add_noise turned every inactive UAS-256 slot into pure noise; zero them
@@ -823,11 +844,17 @@ class WanVideoPipelineACE(BasePipeline):
                 # UAS cannot read (co_valid all False) and adds an exactly-zero latent loss.
                 # The global pair count also normalizes the latent loss per pair over the whole
                 # batch (DP averages gradients over ranks), independent of which rank holds pairs.
-                count = torch.tensor([float(co_valid.sum())], device=self.device)
-                dist.all_reduce(count, op=dist.ReduceOp.SUM)
-                co_active = bool(count.item() > 0)
+                _co_handle = getattr(self, '_co_valid_async', None)
+                self._co_valid_async = None
+                if _co_handle is not None:
+                    from kairos.commons.hcu_fast_ops import wait_cpu_allreduce_sum_scalar
+                    global_cnt = wait_cpu_allreduce_sum_scalar(_co_handle)
+                else:
+                    from kairos.commons.hcu_fast_ops import cpu_allreduce_sum_scalar
+                    global_cnt = cpu_allreduce_sum_scalar(float(co_valid.sum().item()))
+                co_active = global_cnt > 0.0
                 if co_active:
-                    co_loss_scale = dist.get_world_size() / count.item()
+                    co_loss_scale = dist.get_world_size() / global_cnt
             if co_active and not action_scheme.get("noise", True):
                 raise ValueError("co-denoise requires a noised action stream")
         if co_active:
@@ -842,26 +869,11 @@ class WanVideoPipelineACE(BasePipeline):
         if simple_wam_active:
             inputs["action_attend_video_mode_override"] = "all_history_causal"
 
-        # ******************************************************
-        # debug code
-        if not hasattr(self, 'call_count'):
-            self.call_count = 0
-        if self.call_count % 1 == 0:
-            # solve multi-gpu sync error (NCCL timeout)
-            if torch.distributed.is_initialized():
-                # print('barrier sync ranks at {} {} : {}'.format(torch.distributed.get_rank(),self.call_count, time.time()))
-                torch.cuda.synchronize()
-                # t0 = time.time()
-                # torch.distributed.barrier()
-                torch.distributed.barrier(device_ids=[torch.cuda.current_device()])
-                # t1 = time.time()
-                # dura = t1 - t0
-                pass
-                # print('[ [rank {}] call_count: {}  barrier :{:0.4f} ]'.format(torch.distributed.get_rank(), self.call_count, dura))
-        self.call_count += 1
-        # debug code
-        # ******************************************************
 
+
+        if getattr(torch.version, 'hip', None) is not None:
+            from kairos.commons.hcu_fast_ops import wait_pending_allgather
+            wait_pending_allgather()
         noise_pred, noise_pred_action = self.model_fn(**inputs, timestep=timestep, timestep_action=timestep_action)
         noise_pred_co = None
         if co_active:
@@ -911,8 +923,9 @@ class WanVideoPipelineACE(BasePipeline):
                 if self.use_dpo:
                     noise_pred_ref = noise_pred_ref[:, :, his_t:].contiguous()
 
-        if not torch.isfinite(noise_pred).all() or not torch.isfinite(training_target).all():
-            _log_nonfinite_video_branch(noise_pred, training_target, inputs, timestep)
+        if getattr(torch.version, 'hip', None) is None:
+            if not torch.isfinite(noise_pred).all() or not torch.isfinite(training_target).all():
+                _log_nonfinite_video_branch(noise_pred, training_target, inputs, timestep)
 
         if not self.use_dpo:
             video_weight = self._video_loss_weight(timestep)
@@ -1102,8 +1115,18 @@ class WanVideoPipelineACE(BasePipeline):
                     mask.float().mean() if mask is not None
                     else torch.tensor(0.0 if self._simple_wam_pure_step is None else 1.0))
             if dist.get_rank() == 0:
-                print(f'loss_total: {loss_total:0.4f} loss_video: {loss_video:0.4f} loss_action: {loss_action:0.4f} loss_video_alpha: {self.loss_video_alpha} loss_action_alpha: {self.loss_action_alpha} raw_action_loss_per_sample: {action_loss_per_sample.mean():0.4f} raw_action_weight: {action_weight.mean():0.4f}'
-                      + (f' loss_co_latent: {loss_co_log:0.4f}' if loss_co is not None else ''))
+                _args = (
+                    loss_total.detach(), loss_video.detach(), loss_action.detach(),
+                    self.loss_video_alpha, self.loss_action_alpha,
+                    action_loss_per_sample.mean().detach(), action_weight.mean().detach(),
+                    loss_co_log.detach() if loss_co is not None else None,
+                )
+                self._emit_or_defer_log(lambda a=_args: print(
+                    f'loss_total: {a[0]:0.4f} loss_video: {a[1]:0.4f} loss_action: {a[2]:0.4f} '
+                    f'loss_video_alpha: {a[3]} loss_action_alpha: {a[4]} '
+                    f'raw_action_loss_per_sample: {a[5]:0.4f} raw_action_weight: {a[6]:0.4f}'
+                    + (f' loss_co_latent: {a[7]:0.4f}' if a[7] is not None else '')
+                ))
         else:
             mode2_weight = float(
                 inputs.get(
@@ -1120,22 +1143,34 @@ class WanVideoPipelineACE(BasePipeline):
                 'loss_total': loss_total.detach(),
             }
             if dist.get_rank() == 0:
-                print(f'loss_total: {loss_total:0.4f} loss_video: {loss_video:0.4f} mode2_weight: {mode2_weight:0.2f} action_loss: disabled (mode2/video-only)')
+                _args2 = (loss_total.detach(), loss_video.detach(), mode2_weight)
+                self._emit_or_defer_log(lambda a=_args2: print(
+                    f'loss_total: {a[0]:0.4f} loss_video: {a[1]:0.4f} mode2_weight: {a[2]:0.2f} action_loss: disabled (mode2/video-only)'
+                ))
 
         if self.vae2 is not None:
             loss_total = loss_total + vae_matched_loss
 
         return loss_total
 
+    def _emit_or_defer_log(self, fn):
+        if getattr(self, '_defer_loss_print', False):
+            self._pending_loss_log = fn
+        else:
+            fn()
+
     def _video_loss_weight(self, timestep):
         """Flow-matching video weight; Simple-WAM pure-noise steps use their own weight."""
-        mask = getattr(self, '_simple_wam_pure_mask', None)
-        if mask is not None:
+        mask_cpu = getattr(self, '_simple_wam_pure_mask', None)
+        if mask_cpu is not None:
+            mask = getattr(self, '_simple_wam_pure_mask_dev', None)
+            if mask is None:
+                mask = mask_cpu
             # Simple-WAM mixed batch [B]: pure-noise weight for drawn samples, the scheduler weight otherwise.
             shared = torch.as_tensor(self.scheduler.training_weight(self._simple_wam_shared_timestep),
-                                     dtype=torch.float32).reshape(())
+                                     dtype=torch.float32, device=mask.device).reshape(())
             pure_w = float((getattr(self, 'simple_wam_cfg', None) or normalize_simple_wam_cfg())['pure_noise_video_loss_weight'])
-            return torch.where(mask.cpu(), torch.full((mask.shape[0],), pure_w), shared.expand(mask.shape[0]))
+            return torch.where(mask, torch.full((mask.shape[0],), pure_w, device=mask.device, dtype=torch.float32), shared.expand(mask.shape[0]))
         weight = self.scheduler.training_weight(timestep)
         pure = getattr(self, '_simple_wam_pure_step', None)
         if pure is not None:
@@ -2909,6 +2944,10 @@ class WanVideoPipelineACE(BasePipeline):
         # return video
 
     def preprocess_video(self, videos, torch_dtype=None, device=None, pattern="B C T H W", min_value=-1, max_value=1):
+        if isinstance(videos, torch.Tensor) and videos.ndim == 5 and videos.shape[-1] == 3 and pattern == "B C T H W":
+            out = videos.to(dtype=torch_dtype or self.torch_dtype, device=device or self.device, non_blocking=True)
+            out = out.mul_((max_value - min_value) / 255.0).add_(min_value)
+            return out.permute(0, 4, 1, 2, 3)
         res = []
         """
         for video in videos:
@@ -2943,6 +2982,10 @@ class WanVideoPipelineACE(BasePipeline):
             except:
                 pass
             videos = np.zeros((len(videos), 1, h, w, 3), dtype=np.uint8)
+        if pattern == "B C T H W":
+            videos = torch.from_numpy(videos).to(device=device or self.device, non_blocking=True)
+            videos = videos.to(dtype=torch_dtype or self.torch_dtype).mul_((max_value - min_value) / 255.0).add_(min_value)
+            return videos.permute(0, 4, 1, 2, 3)
         videos = torch.from_numpy(videos).permute(0, 4, 1, 2, 3).contiguous()
         # move to cuda
         videos = videos.to(dtype=torch_dtype or self.torch_dtype, device=device or self.device, non_blocking=True)
@@ -3010,7 +3053,11 @@ class WanVideoUnit_InputVideoEmbedder(PipelineUnit):
         if input_video is None:
             return {"latents": noise}
         pipe.load_models_to_device(["vae"])
-        input_video = pipe.preprocess_video(input_video)
+        _vid_u8 = getattr(pipe, '_fast_video_u8', None)
+        if _vid_u8 is not None and _vid_u8.ndim == 5 and _vid_u8.shape[0] == len(input_video):
+            input_video = pipe.preprocess_video(_vid_u8)
+        else:
+            input_video = pipe.preprocess_video(input_video)
         # print(f'DBG VAE: {self.__class__.__name__} input_video: {len(input_video)}, noise: {noise.shape}, tiled:{tiled}, tile_size:{tile_size}, tile_stride:{tile_stride}, vace_reference_image:{vace_reference_image}')
         input_latents = pipe.vae.encode(input_video, device=pipe.device, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride).to(dtype=pipe.torch_dtype, device=pipe.device)
         
@@ -3063,7 +3110,18 @@ class WanVideoUnit_PromptEmbedder(PipelineUnit):
 
         pipe.load_models_to_device(self.onload_model_names)
         # print(f'DBG PROMPTER: {self.__class__.__name__} positive: {positive} prompt: {prompt} input_image: {input_image}')
-        prompt_emb, attn_mask = pipe.prompter.encode_prompt(prompt, images=vlm_input_image, positive=positive, device=pipe.device)
+        _vlm_imgs = vlm_input_image
+        if isinstance(vlm_input_image, torch.Tensor) and vlm_input_image.ndim == 4:
+            _vlm_imgs = vlm_input_image
+        elif (
+            vlm_input_image is not None
+            and getattr(pipe, '_fast_video_u8_first_frame_ok', False)
+            and getattr(pipe, '_fast_video_u8', None) is not None
+        ):
+            _u8 = pipe._fast_video_u8
+            if _u8.ndim == 5 and _u8.shape[0] == (len(vlm_input_image) if isinstance(vlm_input_image, (list, tuple)) else 1):
+                _vlm_imgs = _u8[:, 0]
+        prompt_emb, attn_mask = pipe.prompter.encode_prompt(prompt, images=_vlm_imgs, positive=positive, device=pipe.device)
         """
         NOTE: now we move this part outside in train.py, in order to switch it with other conditions
         if self.p_uncond > 0:
@@ -3101,6 +3159,10 @@ class WanVideoUnit_RobotStateEncodeToContext(PipelineUnit):
         if not (hasattr(pipe.dit, 'action_dit') and hasattr(pipe.dit.action_dit, 'proprio_encoder')):
             print('pipe.dit.action_dit.proprio_encoder not found')
             return {}
+
+        if getattr(torch.version, 'hip', None) is not None:
+            from kairos.commons.hcu_fast_ops import wait_pending_allgather
+            wait_pending_allgather()
 
         if pipe.dit.action_dit.proprio_encoder.training:
             logging_once('!!! enable_grad for `robot_state_to_context`, train mode!!!')
@@ -3255,39 +3317,80 @@ class WanVideoUnit_ImageEmbedderFused(PipelineUnit):
     """
     def __init__(self):
         super().__init__(
-            input_params=("input_image", "latents", "height", "width", "tiled", "tile_size", "tile_stride"),
+            input_params=(
+                "input_image", "latents", "height", "width", "tiled", "tile_size", "tile_stride",
+                "input_latents", "input_video", "vace_reference_image",
+            ),
             onload_model_names=("vae",)
         )
 
-    def process(self, pipe: WanVideoPipelineACE, input_image, latents, height, width, tiled, tile_size, tile_stride):
+    def process(self, pipe: WanVideoPipelineACE, input_image, latents, height, width, tiled, tile_size, tile_stride,
+                input_latents=None, input_video=None, vace_reference_image=None):
         fuse_vae_embedding_in_latents = pipe.dit.video_dit.fuse_vae_embedding_in_latents
-
         if input_image is None or not fuse_vae_embedding_in_latents:
             return {}
+        if (
+            isinstance(input_image, torch.Tensor)
+            and isinstance(input_video, torch.Tensor)
+            and input_image.ndim == 4
+            and input_video.ndim == 5
+            and input_image.shape[0] == input_video.shape[0]
+            and int(input_image.shape[1]) == height
+            and int(input_image.shape[2]) == width
+            and input_latents is not None
+            and vace_reference_image is None
+            and pipe.vae2 is None
+        ):
+            z = input_latents[:, :, :1].to(dtype=pipe.torch_dtype, device=pipe.device)
+            t = z.shape[2]
+            latents[:, :, 0: t] = z
+            return {"latents": latents, "fuse_vae_embedding_in_latents": True, "first_frame_latents": z}
         if not isinstance(input_image, (list, tuple)):
             input_image = [input_image]
-        pipe.load_models_to_device(self.onload_model_names)
 
-        if isinstance(input_image, (list, tuple)) and isinstance(input_image[0], (list, tuple)) and len(input_image[0]) > 1:
-            # multi history frames, encode usine video style encoding
-            resized_input_image = []
-            for v in input_image:
-                resized_input_image.append([vi.resize((width, height)) for vi in v])
-            v = pipe.preprocess_video(resized_input_image)
-            z = pipe.vae.encode(v, device=pipe.device, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride)
-
-            if pipe.vae2 is not None:
-                z_2 = pipe.vae2.encode(v, device=pipe.device, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride)
+        is_multi_history = (
+            len(input_image) > 0
+            and isinstance(input_image[0], (list, tuple))
+            and len(input_image[0]) > 1
+        )
+        is_video_first_frame = (
+            isinstance(input_video, (list, tuple))
+            and len(input_video) == len(input_image)
+            and all(
+                isinstance(vid, (list, tuple))
+                and len(vid) > 0
+                and ((img[0] if isinstance(img, (list, tuple)) and len(img) == 1 else img) is vid[0])
+                for img, vid in zip(input_image, input_video)
+            )
+        )
+        can_reuse_first_frame = (
+            is_video_first_frame
+            and input_latents is not None
+            and vace_reference_image is None
+            and pipe.vae2 is None
+            and not is_multi_history
+            and all(
+                getattr(img[0] if isinstance(img, (list, tuple)) else img, "size", None) == (width, height)
+                for img in input_image
+            )
+        )
+        if can_reuse_first_frame:
+            z = input_latents[:, :, :1].to(dtype=pipe.torch_dtype, device=pipe.device)
+            z_2 = None
         else:
-            images = []
-            for image in input_image:
-                if isinstance(image, (list, tuple)):
-                    assert len(image) == 1
-                    image = image[0]
-                images.append(pipe.preprocess_image(image.resize((width, height))).transpose(0, 1))
-            z = pipe.vae.encode(images, device=pipe.device, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride)
-            if pipe.vae2 is not None:
-                z_2 = pipe.vae2.encode(images, device=pipe.device, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride)
+            pipe.load_models_to_device(self.onload_model_names)
+            if is_multi_history:
+                media = pipe.preprocess_video([[vi.resize((width, height)) for vi in v] for v in input_image])
+            else:
+                media = []
+                for image in input_image:
+                    if isinstance(image, (list, tuple)):
+                        assert len(image) == 1
+                        image = image[0]
+                    media.append(pipe.preprocess_image(image.resize((width, height))).transpose(0, 1))
+            enc_opts = dict(device=pipe.device, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride)
+            z = pipe.vae.encode(media, **enc_opts)
+            z_2 = pipe.vae2.encode(media, **enc_opts) if pipe.vae2 is not None else None
         # print(f'DBG VAE: {self.__class__.__name__}')
         # print(f'DBG VAE: {self.__class__.__name__} input_image: {input_image[0].size}, latents: {latents.shape}, height: {height}, width: {width},  tiled:{tiled}, tile_size:{tile_size}, tile_stride:{tile_stride}')
 

@@ -3,6 +3,11 @@ from typing import Any, Callable, Dict, List, Optional, Union
 import os
 import torch
 import torch.nn as nn
+from kairos.commons.hcu_vlm_fast import (
+    fast_qwen_tensor_encode,
+    patch_visual_patch_embed_linear,
+    setup_vlm_double_buf_shard,
+)
 
 from transformers import Qwen3_5ForConditionalGeneration, AutoTokenizer
 from transformers import AutoProcessor
@@ -45,7 +50,11 @@ class Qwen3_5_TextEncoder(nn.Module):
         print('RNV: kairos_rm_sys_prompt_in_vlm: {}'.format(self.kairos_rm_sys_prompt_in_vlm))
         print('RNV: kairos_drop_img_in_vlm: {}'.format(self.kairos_drop_img_in_vlm))
 
+        self._skip_lm_head = True
         self.text_encoder = Qwen3_5ForConditionalGeneration.from_pretrained(pretrain_path, dtype=dtype)
+        if hasattr(self.text_encoder, 'lm_head'):
+            self.text_encoder.lm_head = nn.Identity()
+        patch_visual_patch_embed_linear(self.text_encoder)
         print('Loading text tokenizer (Qwen3_5Tokenizer)')
         self.tokenizer = AutoTokenizer.from_pretrained(pretrain_path)
 
@@ -82,6 +91,47 @@ class Qwen3_5_TextEncoder(nn.Module):
             print('TEXT_ENCODER-setting|| max_pixels: {}'.format(self.max_pixels))
             print('TEXT_ENCODER-setting|| dtype: {}'.format(dtype))
             print('TEXT_ENCODER-setting|| device: {}'.format(device))
+
+    @staticmethod
+    def _output_length(length: int, bsz: int) -> int:
+        if length and bsz > 1 and (getattr(torch.version, 'hip', None) is not None):
+            return ((length + 31) // 32) * 32
+        return length
+
+    def _pack_prompt_embeds(self, seqs, device, dtype):
+        bsz = len(seqs)
+        max_l = max((h.shape[0] for h in seqs), default=0)
+        hidden_dim = seqs[0].shape[-1] if seqs else self.text_encoder.config.hidden_size
+        if max_l == 0:
+            return (
+                torch.zeros((bsz, 1, hidden_dim), device=device, dtype=dtype),
+                torch.zeros((bsz, 1), device=device, dtype=torch.bool),
+            )
+        out_l = self._output_length(max_l, bsz)
+        prompt_embeds = torch.zeros((bsz, out_l, hidden_dim), device=device, dtype=dtype)
+        encoder_attention_mask = torch.zeros((bsz, out_l), device=device, dtype=torch.bool)
+        for i, h in enumerate(seqs):
+            length = h.shape[0]
+            if length > 0:
+                prompt_embeds[i, :length] = h.to(device=device, dtype=dtype, non_blocking=True)
+                encoder_attention_mask[i, :length] = True
+        return prompt_embeds, encoder_attention_mask
+
+    def _forward_hidden_states(self, model_inputs):
+        _start_fn = getattr(self, "_fast_shard_start_fn", None)
+        if _start_fn is not None:
+            _start_fn()
+        _rel_fn = getattr(self, "_fast_shard_release_fn", None)
+        try:
+            if getattr(self, '_skip_lm_head', False) and hasattr(self.text_encoder, 'model'):
+                return self.text_encoder.model(
+                    **model_inputs, use_cache=False, output_hidden_states=False
+                ).last_hidden_state
+            return self.text_encoder(**model_inputs, output_hidden_states=True).hidden_states[-1]
+        finally:
+            self._cpu_input_ids = None
+            if _rel_fn is not None:
+                _rel_fn()
 
     def _apply_chat_template(self, messages):
         kwargs = dict(tokenize=False, add_generation_prompt=True)
@@ -121,12 +171,12 @@ class Qwen3_5_TextEncoder(nn.Module):
             return_tensors="pt",
             images_kwargs=dict(max_pixels=448 * 448, do_resize=True),
         )
+        self._cpu_input_ids = model_inputs.get("input_ids", None)
         model_inputs = {
-            k: v.to(device) if isinstance(v, torch.Tensor) else v
+            k: v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v
             for k, v in model_inputs.items()
         }
-        out = self.text_encoder(**model_inputs, output_hidden_states=True)
-        hidden_states = out.hidden_states[-1]
+        hidden_states = self._forward_hidden_states(model_inputs)
         input_ids = model_inputs["input_ids"]
         attn_mask = model_inputs.get(
             "attention_mask", torch.ones_like(input_ids, dtype=torch.long)
@@ -152,7 +202,10 @@ class Qwen3_5_TextEncoder(nn.Module):
         # Move model (you may prefer doing this once in __init__ for performance)
         device = device or torch.device("cuda")
         dtype = dtype or self.text_encoder.dtype
-        self.text_encoder.to(device=device, dtype=dtype)
+        if not getattr(self, "_fast_sharded", False) and getattr(torch.version, "hip", None) is not None and str(device).startswith("cuda"):
+            setup_vlm_double_buf_shard(self, device, dtype, num_groups=16)
+        if not getattr(self, "_fast_sharded", False) and next(self.text_encoder.parameters()).device != device:
+            self.text_encoder.to(device=device, dtype=dtype)
 
         # Normalize batch
         if isinstance(prompt, str):
@@ -160,6 +213,11 @@ class Qwen3_5_TextEncoder(nn.Module):
         else:
             prompt_list = prompt
         bsz = len(prompt_list)
+
+        if isinstance(images, torch.Tensor) and images.ndim == 4 and images.dtype == torch.uint8:
+            fast_res = fast_qwen_tensor_encode(self, prompt_list, images, device, dtype)
+            if fast_res is not None:
+                return fast_res
 
         # Normalize images
         if images is None:
@@ -173,27 +231,9 @@ class Qwen3_5_TextEncoder(nn.Module):
                 raise ValueError(f"len(images)={len(images_list)} must match len(prompt)={bsz}")
 
         has_image = [img is not None for img in images_list]
-        if any(has_image):
-            prompt_h_list = []
-            prompt_m_list = []
-            for p, img in zip(prompt_list, images_list):
-                h, m = self._encode_single_qwen_prompt(p, img, device, dtype)
-                prompt_h_list.append(h)
-                prompt_m_list.append(m)
-            max_L = max(h.shape[0] for h in prompt_h_list) if bsz > 0 else 0
-            if max_L == 0:
-                D = self.text_encoder.config.hidden_size
-                prompt_embeds = torch.zeros((bsz, 1, D), device=device, dtype=dtype)
-                encoder_attention_mask = torch.zeros((bsz, 1), device=device, dtype=torch.bool)
-                return prompt_embeds, encoder_attention_mask
-            D = prompt_h_list[0].shape[-1]
-            prompt_embeds = torch.zeros((bsz, max_L, D), device=device, dtype=dtype)
-            encoder_attention_mask = torch.zeros((bsz, max_L), device=device, dtype=torch.bool)
-            for i, (h, m) in enumerate(zip(prompt_h_list, prompt_m_list)):
-                L = h.shape[0]
-                prompt_embeds[i, :L] = h
-                encoder_attention_mask[i, :L] = m
-            return prompt_embeds.to(dtype=dtype), encoder_attention_mask
+        if any(has_image) and not all(has_image):
+            seqs = [self._encode_single_qwen_prompt(p, img, device, dtype)[0] for p, img in zip(prompt_list, images_list)]
+            return self._pack_prompt_embeds(seqs, device, dtype)
 
         chat_texts = []
         for p, img in zip(prompt_list, images_list):
@@ -221,63 +261,26 @@ class Qwen3_5_TextEncoder(nn.Module):
 
         model_inputs = self.processor(
             text=chat_texts,
-            images=None,
+            images=images_list if all(has_image) else None,
             padding=True,
             truncation=True,
             max_length=self.tokenizer_max_length,
             return_tensors="pt",
             images_kwargs=dict(max_pixels=448 * 448, do_resize=True),
         )
-
-        # Qwen2.5 patch_size= 14 || Qwen3.5 patch_size= 16
-        # pixel_values: [N, D] N = H-patches * W-patches -> resize to [H-patches * patch-size,  W-patches * patch-size]
-
-        # The processor returns different keys depending on whether images exist
-        model_inputs = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in model_inputs.items()}
-
-        out = self.text_encoder(
-            **model_inputs,
-            output_hidden_states=True,
-        )
-        hidden_states = out.hidden_states[-1]  # [B, N, D]
-        input_ids = model_inputs["input_ids"]  # [B, N]
-        attn_mask = model_inputs.get("attention_mask", torch.ones_like(input_ids, dtype=torch.long))
-
-        # Slice hidden states for prompt span only, then pad to max prompt length in batch
-        prompt_h_list = []
-        prompt_m_list = []
-        for i in range(bsz):
-            # Valid token count from attention mask
-            valid_len = int(attn_mask[i].sum().item())
-            ids_i = input_ids[i, :valid_len].detach().cpu()
-
-            start = self.prompt_template_encode_start_idx
-            end = valid_len
-
-            h = hidden_states[i, start:end, :]  # [Li, D]
-            m = torch.ones((h.shape[0],), device=device, dtype=torch.bool)
-
-            prompt_h_list.append(h)
-            prompt_m_list.append(m)
-
-        max_L = max(h.shape[0] for h in prompt_h_list) if bsz > 0 else 0
-        if max_L == 0:
-            # Degenerate fallback (shouldn’t happen unless everything got truncated away)
-            D = hidden_states.shape[-1]
-            prompt_embeds = hidden_states.new_zeros((bsz, 1, D))
-            encoder_attention_mask = torch.zeros((bsz, 1), device=device, dtype=torch.bool)
-            return prompt_embeds.to(dtype=dtype), encoder_attention_mask
-
-        D = hidden_states.shape[-1]
-        prompt_embeds = hidden_states.new_zeros((bsz, max_L, D))
-        encoder_attention_mask = torch.zeros((bsz, max_L), device=device, dtype=torch.bool)
-
-        for i, (h, m) in enumerate(zip(prompt_h_list, prompt_m_list)):
-            L = h.shape[0]
-            prompt_embeds[i, :L] = h
-            encoder_attention_mask[i, :L] = m
-
-        return prompt_embeds.to(dtype=dtype), encoder_attention_mask
+        cpu_attn_mask = model_inputs.get("attention_mask", None)
+        self._cpu_input_ids = model_inputs.get("input_ids", None)
+        model_inputs = {k: v.to(device, non_blocking=True) if isinstance(v, torch.Tensor) else v for k, v in model_inputs.items()}
+        hidden_states = self._forward_hidden_states(model_inputs)
+        if cpu_attn_mask is not None and not cpu_attn_mask.is_cuda:
+            valid_lens = cpu_attn_mask.sum(dim=1).tolist()
+        else:
+            input_ids = model_inputs["input_ids"]
+            attn_mask = model_inputs.get("attention_mask", torch.ones_like(input_ids, dtype=torch.long))
+            valid_lens = attn_mask.sum(dim=1).tolist()
+        start = self.prompt_template_encode_start_idx
+        seqs = [hidden_states[i, start : max(start, int(valid_lens[i])), :] for i in range(bsz)]
+        return self._pack_prompt_embeds(seqs, device, dtype)
 
     def encode_prompt(self, prompt, images=None, positive=True, device='cuda'):
         # if not positive:

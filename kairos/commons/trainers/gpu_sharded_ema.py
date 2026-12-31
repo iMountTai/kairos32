@@ -141,7 +141,11 @@ class GpuShardedEMA:
             if missing:
                 raise ValueError(f'EMA keys/shapes differ from the model: {missing[:5]}')
             lo, hi, self.parts = _portions(self.schema, self.rank, self.count)
-            self.shadow = torch.empty(hi - lo, device=self.device, dtype=torch.float32)
+            self._cpu_offload = (getattr(torch.version, 'hip', None) is not None and self.count > 1)
+            if self._cpu_offload:
+                self.shadow = torch.empty(hi - lo, device='cpu', dtype=torch.float32, pin_memory=True)
+            else:
+                self.shadow = torch.empty(hi - lo, device=self.device, dtype=torch.float32)
             if path:
                 with open(path, 'rb') as f:
                     f.seek(data_start + 4 * lo)
@@ -152,7 +156,11 @@ class GpuShardedEMA:
                     self.shadow.copy_(torch.frombuffer(data, dtype=torch.float32))
             else:
                 for name, a, b, x, y in self.parts:
-                    self.shadow[x:y].copy_(self.params[name].detach().view(-1)[a:b])
+                    src_t = self.params[name].detach().view(-1)[a:b]
+                    if self._cpu_offload:
+                        self.shadow[x:y].copy_(src_t.float().cpu())
+                    else:
+                        self.shadow[x:y].copy_(src_t)
             if not _all_finite(self.shadow):
                 raise ValueError('non-finite initial EMA')
             self.targets, self.sources = [], []
@@ -177,11 +185,70 @@ class GpuShardedEMA:
     @torch.no_grad()
     def update(self):
         """One EMA step on the local shard (no communication). Call on every rank after the optimizer step."""
+        if getattr(self, '_cpu_offload', False):
+            if self.targets:
+                decay = self.decay
+                one_minus = 1.0 - decay
+                # Stream contiguous 64 MiB chunks through a single transient GPU buffer (overlapped on reduction_stream with VAE!)
+                chunk_elems = 16_000_000  # 64 MiB FP32
+                max_slice = max((b - a for _, a, b in self.sources), default=0)
+                buf_sz = max(chunk_elems, max_slice)
+                buf_sh = torch.empty(buf_sz, device=self.device, dtype=torch.float32)
+                buf_pm = torch.empty(buf_sz, device=self.device, dtype=torch.float32)
+                # Group consecutive targets into contiguous spans of self.shadow up to chunk_elems
+                idx = 0
+                nt = len(self.targets)
+                while idx < nt:
+                    # Collect a contiguous span of targets whose total numel <= buf_sz
+                    batch_len = 0
+                    end_idx = idx
+                    # Check contiguity in self.shadow
+                    cur_base = self.targets[idx].storage_offset()
+                    while end_idx < nt:
+                        t_e = self.targets[end_idx]
+                        n_e = t_e.numel()
+                        if end_idx > idx and (t_e.storage_offset() != cur_base + batch_len or batch_len + n_e > buf_sz):
+                            break
+                        batch_len += n_e
+                        end_idx += 1
+                    sh_cpu = self.shadow.narrow(0, cur_base, batch_len)
+                    sh_gpu = buf_sh.narrow(0, 0, batch_len)
+                    pm_gpu = buf_pm.narrow(0, 0, batch_len)
+                    sh_gpu.copy_(sh_cpu, non_blocking=True)
+                    off = 0
+                    for j in range(idx, end_idx):
+                        p, a, b = self.sources[j]
+                        nj = b - a
+                        pm_gpu.narrow(0, off, nj).copy_(p.detach().view(-1)[a:b])
+                        off += nj
+                    sh_gpu.mul_(decay).add_(pm_gpu, alpha=one_minus)
+                    sh_cpu.copy_(sh_gpu, non_blocking=True)
+                    idx = end_idx
+                del buf_sh, buf_pm
+            self.updates += 1
+            return
         if self.targets:
-            # Re-read each parameter's current storage: the optimizer may swap it.
-            values = [p.detach().view(-1)[a:b].float() for p, a, b in self.sources]
-            torch._foreach_mul_(self.targets, self.decay)
-            torch._foreach_add_(self.targets, values, alpha=1.0 - self.decay)
+            # Chunked FP32 update: avoids materializing a 2.65 GiB temporary list all at once
+            # (prevents HIPCachingAllocator OOM retries when VRAM headroom is tight).
+            decay = self.decay
+            one_minus = 1.0 - decay
+            chunk_t, chunk_v = [], []
+            chunk_numel = 0
+            limit = 16_000_000  # ~64 MiB temporary FP32 budget
+            for tgt, (p, a, b) in zip(self.targets, self.sources):
+                n = b - a
+                if chunk_t and chunk_numel + n > limit:
+                    torch._foreach_mul_(chunk_t, decay)
+                    torch._foreach_add_(chunk_t, chunk_v, alpha=one_minus)
+                    chunk_t.clear()
+                    chunk_v.clear()
+                    chunk_numel = 0
+                chunk_t.append(tgt)
+                chunk_v.append(p.detach().view(-1)[a:b].float())
+                chunk_numel += n
+            if chunk_t:
+                torch._foreach_mul_(chunk_t, decay)
+                torch._foreach_add_(chunk_t, chunk_v, alpha=one_minus)
         self.updates += 1
 
     def save(self, target, metadata=None):

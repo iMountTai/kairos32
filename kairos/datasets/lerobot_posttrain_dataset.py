@@ -234,6 +234,7 @@ class _Video:
         except Exception:  # decord missing or codec unsupported (e.g. AV1)
             import av
             with av.open(path) as c:
+                c.streams.video[0].thread_count = 1
                 self._frames = [f.to_ndarray(format='rgb24') for f in c.decode(video=0)]
             self._vr = None
 

@@ -179,22 +179,12 @@ def freqs_cis_at_positions(dim: int, positions: torch.Tensor, theta: float = 100
 
 
 def rope_apply(x, freqs, num_heads):
-    x = rearrange(x, "b s (n d) -> b s n d", n=num_heads)
-    x_out = torch.view_as_complex(x.to(torch.float64).reshape(
-        x.shape[0], x.shape[1], x.shape[2], -1, 2))
-    x_out = torch.view_as_real(x_out * freqs).flatten(2)
-    return x_out.to(x.dtype)
+    x0, x1 = x.unflatten(-1, (num_heads, -1, 2)).float().unbind(-1)
+    cos, sin = (freqs.real.float(), freqs.imag.float()) if freqs.is_complex() else freqs.float().unbind(-1)
+    return torch.stack((x0 * cos - x1 * sin, x0 * sin + x1 * cos), dim=-1).flatten(-3).to(x.dtype)
 
 def rope_apply_for3d(x, num_frames, freqs, num_heads):
-    B, L, D = x.shape
-    x = rearrange(x, "b s (n d) -> b s n d", n=num_heads)
-
-    x_out = torch.view_as_complex(x.to(torch.float64).reshape(
-        x.shape[0], x.shape[1], x.shape[2], -1, 2))
-    x_out = torch.view_as_real(x_out * freqs).flatten(2)
-
-    x_out = x_out.reshape(B, L, D)
-    return x_out.to(x.dtype)
+    return rope_apply(x, freqs, num_heads)
 
 
 class RMSNorm(nn.Module):
@@ -1341,7 +1331,6 @@ class DiTBlock(nn.Module):
             dist.all_reduce(grad, op=dist.ReduceOp.SUM, group=self.context_group)
             # grad /= dist.get_world_size(group=self.context_group)
 
-            torch.cuda.empty_cache()
             return grad
         
         if self.context_group_size > 1:
@@ -1810,7 +1799,6 @@ class ACEWorldDiT(torch.nn.Module):
                         ffn_mode=ffn_mode,
                         default_action_domain=self.default_action_domain,
                 )
-                _block.register_full_backward_hook(cacher_hook)
                 _blocks.append(_block)
         else:
             # kairos 3.1_pre
@@ -1875,7 +1863,6 @@ class ACEWorldDiT(torch.nn.Module):
 
                 if layer_desc == 'GATED':
                     gidx += 1
-                _block.register_full_backward_hook(cacher_hook)
                 _blocks.append(_block)
         self.blocks = nn.ModuleList(_blocks)
         print(f'{self.__class__.__name__} use_seq_parallel: {use_seq_parallel}')

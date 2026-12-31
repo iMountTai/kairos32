@@ -9,6 +9,33 @@ from megatron.core import parallel_state
 
 CACHE_T = 2
 
+def _vae_fast_enabled():
+    return getattr(torch.version, "hip", None) is not None
+
+
+def _convert_vae_encoder_channels_last_3d(model):
+    for target in (getattr(model, "encoder", None), getattr(model, "conv1", None)):
+        if target is None:
+            continue
+        for m in target.modules():
+            if isinstance(m, nn.Conv3d):
+                if not m.weight.data.is_contiguous(memory_format=torch.channels_last_3d):
+                    m.weight.data = m.weight.data.to(memory_format=torch.channels_last_3d)
+            elif isinstance(m, nn.Conv2d):
+                if not m.weight.data.is_contiguous(memory_format=torch.channels_last):
+                    m.weight.data = m.weight.data.to(memory_format=torch.channels_last)
+
+
+def _5d_to_4d_nhwc(x):
+    b, c, t, h, w = x.shape
+    return x.permute(0, 2, 3, 4, 1).reshape(b * t, h, w, c).permute(0, 3, 1, 2), b, t
+
+
+def _4d_to_5d_ndhwc(x, b, t):
+    _, c, h, w = x.shape
+    return x.permute(0, 2, 3, 1).reshape(b, t, h, w, c).permute(0, 4, 1, 2, 3)
+
+
 
 def check_is_instance(model, module_class):
     if isinstance(model, module_class):
@@ -43,13 +70,29 @@ class CausalConv3d(nn.Conv3d):
                          self.padding[1], 2 * self.padding[0], 0)
         self.padding = (0, 0, 0)
 
-    def forward(self, x, cache_x=None):
+    def forward(self, x, cache_x=None, pre_tpad=False):
+        if _vae_fast_enabled() and x.is_cuda:
+            pW_l, pW_r, pH_l, pH_r, pT_l, pT_r = self._padding
+            if cache_x is not None and pT_l > 0:
+                cache_x = cache_x.to(x.device)
+                x = torch.cat([cache_x, x], dim=2)
+                pT_l -= cache_x.shape[2]
+            if pre_tpad:
+                pT_l = 0
+            if pT_l > 0 or pT_r > 0:
+                x = F.pad(x, (0, 0, 0, 0, pT_l, pT_r))
+            if pH_l == pH_r and pW_l == pW_r:
+                return F.conv3d(x, self.weight, self.bias, self.stride, (0, pH_l, pW_l), self.dilation, self.groups)
+            if pH_l or pH_r or pW_l or pW_r:
+                x = F.pad(x, (pW_l, pW_r, pH_l, pH_r, 0, 0))
+            return F.conv3d(x, self.weight, self.bias, self.stride, (0, 0, 0), self.dilation, self.groups)
         padding = list(self._padding)
         if cache_x is not None and self._padding[4] > 0:
             cache_x = cache_x.to(x.device)
             x = torch.cat([cache_x, x], dim=2)
             padding[4] -= cache_x.shape[2]
-        x = F.pad(x, padding)
+        if any(padding):
+            x = F.pad(x, padding)
 
         return super().forward(x)
 
@@ -67,6 +110,16 @@ class RMS_norm(nn.Module):
         self.bias = nn.Parameter(torch.zeros(shape)) if bias else 0.
 
     def forward(self, x):
+        if (
+            _vae_fast_enabled()
+            and x.is_cuda
+            and self.channel_first
+            and x.stride(1) == 1
+            and isinstance(self.bias, float)
+            and self.bias == 0.0
+        ):
+            from kairos.commons.hcu_vae_fast import fused_ndhwc_rmsnorm
+            return fused_ndhwc_rmsnorm(x, self.gamma, self.scale, apply_silu=False)
         return F.normalize(
             x, dim=(1 if self.channel_first else
                     -1)) * self.scale * self.gamma + self.bias
@@ -157,9 +210,14 @@ class Resample(nn.Module):
                                     3)
                     x = x.reshape(b, c, t * 2, h, w)
         t = x.shape[2]
-        x = rearrange(x, 'b c t h w -> (b t) c h w')
-        x = self.resample(x)
-        x = rearrange(x, '(b t) c h w -> b c t h w', t=t)
+        if x.ndim == 5 and x.stride(1) == 1:
+            x, b_cur, t_cur = _5d_to_4d_nhwc(x)
+            x = self.resample(x)
+            x = _4d_to_5d_ndhwc(x, b_cur, t_cur)
+        else:
+            x = rearrange(x, 'b c t h w -> (b t) c h w')
+            x = self.resample(x)
+            x = rearrange(x, '(b t) c h w -> b c t h w', t=t)
 
         if self.mode == 'downsample3d':
             if feat_cache is not None:
@@ -173,6 +231,8 @@ class Resample(nn.Module):
                         torch.cat([feat_cache[idx][:, :, -1:, :, :], x], 2))
                     feat_cache[idx] = cache_x
                     feat_idx[0] += 1
+            elif _vae_fast_enabled() and x.shape[2] > 1:
+                x = torch.cat([x[:, :, :1, :, :], self.time_conv(x)], dim=2)
         return x
 
     def init_weight(self, conv):
@@ -283,6 +343,26 @@ class ResidualBlock(nn.Module):
 
     def forward(self, x, feat_cache=None, feat_idx=[0]):
         h = self.shortcut(x)
+        if _vae_fast_enabled() and feat_cache is None and x.is_cuda and x.stride(1) == 1:
+            layers = self.residual
+            if (
+                len(layers) == 7
+                and isinstance(layers[0], RMS_norm)
+                and isinstance(layers[1], nn.SiLU)
+                and isinstance(layers[2], CausalConv3d)
+                and isinstance(layers[3], RMS_norm)
+                and isinstance(layers[4], nn.SiLU)
+                and isinstance(layers[6], CausalConv3d)
+            ):
+                from kairos.commons.hcu_vae_fast import fused_ndhwc_rmsnorm
+                tpad0 = layers[2]._padding[4]
+                x = fused_ndhwc_rmsnorm(x, layers[0].gamma, layers[0].scale, apply_silu=True, t_pad=tpad0)
+                x = layers[2](x, pre_tpad=(tpad0 > 0))
+                tpad1 = layers[6]._padding[4]
+                x = fused_ndhwc_rmsnorm(x, layers[3].gamma, layers[3].scale, apply_silu=True, t_pad=tpad1)
+                x = layers[5](x)
+                x = layers[6](x, pre_tpad=(tpad1 > 0))
+                return x + h
         for layer in self.residual:
             if check_is_instance(layer, CausalConv3d) and feat_cache is not None:
                 idx = feat_idx[0]
@@ -322,6 +402,17 @@ class AttentionBlock(nn.Module):
     def forward(self, x):
         identity = x
         b, c, t, h, w = x.size()
+        if x.stride(1) == 1:
+            x, b_cur, t_cur = _5d_to_4d_nhwc(x)
+            x = self.norm(x)
+            q, k, v = self.to_qkv(x).permute(0, 2, 3, 1).reshape(
+                b_cur * t_cur, 1, h * w, c * 3
+            ).chunk(3, dim=-1)
+            x = F.scaled_dot_product_attention(q, k, v)
+            x = x.squeeze(1).reshape(b_cur * t_cur, h, w, c).permute(0, 3, 1, 2)
+            x = self.proj(x)
+            x = _4d_to_5d_ndhwc(x, b_cur, t_cur)
+            return x + identity
         x = rearrange(x, 'b c t h w -> (b t) c h w')
         x = self.norm(x)
         # compute query, key, value
@@ -362,10 +453,22 @@ class AvgDown3D(nn.Module):
         self.group_size = in_channels * self.factor // out_channels
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if _vae_fast_enabled() and x.is_cuda and x.ndim == 5 and x.stride(1) == 1:
+            from kairos.commons.hcu_vae_fast import fused_ndhwc_avg_down_3d
+            return fused_ndhwc_avg_down_3d(x, self.out_channels, self.factor_t, self.factor_s)
         pad_t = (self.factor_t - x.shape[2] % self.factor_t) % self.factor_t
-        pad = (0, 0, 0, 0, pad_t, 0)
-        x = F.pad(x, pad)
+        if pad_t > 0:
+            x = F.pad(x, (0, 0, 0, 0, pad_t, 0))
         B, C, T, H, W = x.shape
+        if x.ndim == 5 and x.stride(1) == 1:
+            ft, fs = self.factor_t, self.factor_s
+            x = x.permute(0, 2, 3, 4, 1).reshape(
+                B, T // ft, ft, H // fs, fs, W // fs, fs, C
+            )
+            x = x.permute(0, 1, 3, 5, 7, 2, 4, 6).reshape(
+                B, T // ft, H // fs, W // fs, self.out_channels, self.group_size
+            ).mean(dim=-1)
+            return x.permute(0, 4, 1, 2, 3)
         x = x.view(
             B,
             C,
@@ -468,6 +571,11 @@ class Down_ResidualBlock(nn.Module):
         self.downsamples = nn.Sequential(*downsamples)
 
     def forward(self, x, feat_cache=None, feat_idx=[0]):
+        if _vae_fast_enabled():
+            h = self.avg_shortcut(x)
+            for module in self.downsamples:
+                x = module(x, feat_cache, feat_idx)
+            return x + h
         x_copy = x.clone()
         for module in self.downsamples:
             x = module(x, feat_cache, feat_idx)
@@ -981,8 +1089,23 @@ class VideoVAE_(nn.Module):
         x_recon = self.decode(z)
         return x_recon, mu, log_var
 
+    def _get_cached_scale(self, scale, dtype, device):
+        if isinstance(scale[0], torch.Tensor):
+            key = (dtype, device)
+            cache = getattr(self, "_scale_cache", None)
+            if cache is None:
+                cache = {}
+                self._scale_cache = cache
+            if key not in cache:
+                cache[key] = [s.to(dtype=dtype, device=device) for s in scale]
+            return cache[key]
+        return scale.to(dtype=dtype, device=device)
+
     def encode(self, x, scale):
         self.clear_cache()
+        if _vae_fast_enabled():
+            _convert_vae_encoder_channels_last_3d(self)
+            x = x.contiguous(memory_format=torch.channels_last_3d)
         ## cache
         t = x.shape[2]
         iter_ = 1 + (t - 1) // 4
@@ -999,13 +1122,14 @@ class VideoVAE_(nn.Module):
                                     feat_idx=self._enc_conv_idx)
                 out = torch.cat([out, out_], 2)
         mu, log_var = self.conv1(out).chunk(2, dim=1)
-        if isinstance(scale[0], torch.Tensor):
-            scale = [s.to(dtype=mu.dtype, device=mu.device) for s in scale]
+        scale = self._get_cached_scale(scale, mu.dtype, mu.device)
+        if isinstance(scale, list):
             mu = (mu - scale[0].view(1, self.z_dim, 1, 1, 1)) * scale[1].view(
                 1, self.z_dim, 1, 1, 1)
         else:
-            scale = scale.to(dtype=mu.dtype, device=mu.device)
             mu = (mu - scale[0]) * scale[1]
+        if mu.ndim == 5 and not mu.is_contiguous():
+            mu = mu.contiguous()
         return mu
 
     def decode(self, z, scale):
@@ -1082,6 +1206,12 @@ class WanVideoVAE(nn.Module):
         self.context_group_size = 1  # world size 1 when not distributed
         self.context_group = None
 
+
+    def to(self, *args, **kwargs):
+        res = super().to(*args, **kwargs)
+        if _vae_fast_enabled() and hasattr(self, "model"):
+            _convert_vae_encoder_channels_last_3d(self.model)
+        return res
 
     def enable_parallel(self):
         self.use_parallel = True
@@ -1358,8 +1488,22 @@ class WanVideoVAE(nn.Module):
                 hidden_state = self.single_encode(video, device)
             return hidden_state
 
+        if (
+            not batch_encode
+            and not self.use_parallel
+            and isinstance(videos, (list, tuple))
+            and len(videos) > 1
+            and all(isinstance(v, torch.Tensor) and v.shape == videos[0].shape for v in videos)
+        ):
+            videos = torch.stack(list(videos))
+            batch_encode = True
+
+        if not batch_encode and isinstance(videos, torch.Tensor) and videos.ndim == 5 and not tiled and not self.use_parallel:
+            if _vae_fast_enabled():
+                batch_encode = True
         if batch_encode:
-            # print('using batch encode')
+            if isinstance(videos, (list, tuple)):
+                videos = torch.stack(list(videos))
             hidden_states = single_card(videos, device=device, tiled=tiled, tile_size=tile_size, tile_stride=tile_stride)
         else:
             # print('using bs=1 encode')
@@ -1479,28 +1623,35 @@ class VideoVAE38_(VideoVAE_):
     def encode(self, x, scale):
         self.clear_cache()
         x = patchify(x, patch_size=2)
+        if _vae_fast_enabled():
+            _convert_vae_encoder_channels_last_3d(self)
+            x = x.contiguous(memory_format=torch.channels_last_3d)
         t = x.shape[2]
-        iter_ = 1 + (t - 1) // 4
-        for i in range(iter_):
-            self._enc_conv_idx = [0]
-            if i == 0:
-                out = self.encoder(x[:, :, :1, :, :],
-                                   feat_cache=self._enc_feat_map,
-                                   feat_idx=self._enc_conv_idx)
-            else:
-                out_ = self.encoder(x[:, :, 1 + 4 * (i - 1):1 + 4 * i, :, :],
-                                    feat_cache=self._enc_feat_map,
-                                    feat_idx=self._enc_conv_idx)
-                out = torch.cat([out, out_], 2)
+        if _vae_fast_enabled() and t <= 21 and x.is_cuda and x.stride(1) == 1:
+            out = self.encoder(x, feat_cache=None)
+        else:
+            iter_ = 1 + (t - 1) // 4
+            for i in range(iter_):
+                self._enc_conv_idx = [0]
+                if i == 0:
+                    out = self.encoder(x[:, :, :1, :, :],
+                                       feat_cache=self._enc_feat_map,
+                                       feat_idx=self._enc_conv_idx)
+                else:
+                    out_ = self.encoder(x[:, :, 1 + 4 * (i - 1):1 + 4 * i, :, :],
+                                        feat_cache=self._enc_feat_map,
+                                        feat_idx=self._enc_conv_idx)
+                    out = torch.cat([out, out_], 2)
         mu, log_var = self.conv1(out).chunk(2, dim=1)
-        if isinstance(scale[0], torch.Tensor):
-            scale = [s.to(dtype=mu.dtype, device=mu.device) for s in scale]
+        scale = self._get_cached_scale(scale, mu.dtype, mu.device)
+        if isinstance(scale, list):
             mu = (mu - scale[0].view(1, self.z_dim, 1, 1, 1)) * scale[1].view(
                 1, self.z_dim, 1, 1, 1)
         else:
-            scale = scale.to(dtype=mu.dtype, device=mu.device)
             mu = (mu - scale[0]) * scale[1]
         self.clear_cache()
+        if mu.ndim == 5 and not mu.is_contiguous():
+            mu = mu.contiguous()
         return mu
 
 

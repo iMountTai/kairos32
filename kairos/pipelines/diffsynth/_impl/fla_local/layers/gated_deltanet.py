@@ -199,6 +199,7 @@ class GatedDeltaNet(nn.Module):
             self.o_norm = RMSNorm(self.head_v_dim, eps=norm_eps)
         self.o_proj = nn.Linear(self.value_dim, hidden_size, bias=False)
 
+    @torch.compiler.disable
     def forward(
         self,
         hidden_states: torch.Tensor,
