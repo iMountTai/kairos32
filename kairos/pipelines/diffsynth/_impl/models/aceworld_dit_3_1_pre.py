@@ -179,12 +179,26 @@ def freqs_cis_at_positions(dim: int, positions: torch.Tensor, theta: float = 100
 
 
 def rope_apply(x, freqs, num_heads):
-    x0, x1 = x.unflatten(-1, (num_heads, -1, 2)).float().unbind(-1)
-    cos, sin = (freqs.real.float(), freqs.imag.float()) if freqs.is_complex() else freqs.float().unbind(-1)
-    return torch.stack((x0 * cos - x1 * sin, x0 * sin + x1 * cos), dim=-1).flatten(-3).to(x.dtype)
+    if getattr(torch.version, 'hip', None) is not None:
+        x0, x1 = x.unflatten(-1, (num_heads, -1, 2)).float().unbind(-1)
+        cos, sin = (freqs.real.float(), freqs.imag.float()) if freqs.is_complex() else freqs.float().unbind(-1)
+        return torch.stack((x0 * cos - x1 * sin, x0 * sin + x1 * cos), dim=-1).flatten(-3).to(x.dtype)
+    x = rearrange(x, "b s (n d) -> b s n d", n=num_heads)
+    x_out = torch.view_as_complex(x.to(torch.float64).reshape(
+        x.shape[0], x.shape[1], x.shape[2], -1, 2))
+    x_out = torch.view_as_real(x_out * freqs).flatten(2)
+    return x_out.to(x.dtype)
 
 def rope_apply_for3d(x, num_frames, freqs, num_heads):
-    return rope_apply(x, freqs, num_heads)
+    if getattr(torch.version, 'hip', None) is not None:
+        return rope_apply(x, freqs, num_heads)
+    B, L, D = x.shape
+    x = rearrange(x, "b s (n d) -> b s n d", n=num_heads)
+    x_out = torch.view_as_complex(x.to(torch.float64).reshape(
+        x.shape[0], x.shape[1], x.shape[2], -1, 2))
+    x_out = torch.view_as_real(x_out * freqs).flatten(2)
+    x_out = x_out.reshape(B, L, D)
+    return x_out.to(x.dtype)
 
 
 class RMSNorm(nn.Module):
@@ -354,13 +368,16 @@ class SelfAttention(nn.Module):
     def forward(self, x, f, freqs, L=1):
         dilated_length = self.dilated_length
 
-        l_q = self.q(x)
-        l_k = self.k(x)
-
+        if getattr(torch.version, 'hip', None) is not None and self.q.bias is not None and self.k.bias is not None and self.v.bias is not None:
+            _qkv_w = torch.cat((self.q.weight, self.k.weight, self.v.weight), dim=0)
+            _qkv_b = torch.cat((self.q.bias, self.k.bias, self.v.bias), dim=0)
+            l_q, l_k, v = F.linear(x, _qkv_w, _qkv_b).chunk(3, dim=-1)
+        else:
+            l_q = self.q(x)
+            l_k = self.k(x)
+            v = self.v(x)
         q = self.norm_q(l_q)
         k = self.norm_k(l_k)
-
-        v = self.v(x)
         q = rope_apply(q, freqs, self.num_heads)
         k = rope_apply(k, freqs, self.num_heads)
         # print(f"[{torch.distributed.get_rank()}] q pre:", q.shape)
@@ -428,13 +445,16 @@ class SelfAttention(nn.Module):
     def get_atten_qkv(self, x, f, freqs, L=1):
         dilated_length = self.dilated_length
 
-        l_q = self.q(x)
-        l_k = self.k(x)
-
+        if getattr(torch.version, 'hip', None) is not None and self.q.bias is not None and self.k.bias is not None and self.v.bias is not None:
+            _qkv_w = torch.cat((self.q.weight, self.k.weight, self.v.weight), dim=0)
+            _qkv_b = torch.cat((self.q.bias, self.k.bias, self.v.bias), dim=0)
+            l_q, l_k, v = F.linear(x, _qkv_w, _qkv_b).chunk(3, dim=-1)
+        else:
+            l_q = self.q(x)
+            l_k = self.k(x)
+            v = self.v(x)
         q = self.norm_q(l_q)
         k = self.norm_k(l_k)
-
-        v = self.v(x)
         q = rope_apply(q, freqs, self.num_heads)
         k = rope_apply(k, freqs, self.num_heads)
 
@@ -1331,6 +1351,8 @@ class DiTBlock(nn.Module):
             dist.all_reduce(grad, op=dist.ReduceOp.SUM, group=self.context_group)
             # grad /= dist.get_world_size(group=self.context_group)
 
+            if getattr(torch.version, 'hip', None) is None:
+                torch.cuda.empty_cache()
             return grad
         
         if self.context_group_size > 1:
@@ -1799,6 +1821,8 @@ class ACEWorldDiT(torch.nn.Module):
                         ffn_mode=ffn_mode,
                         default_action_domain=self.default_action_domain,
                 )
+                if getattr(torch.version, 'hip', None) is None:
+                    _block.register_full_backward_hook(cacher_hook)
                 _blocks.append(_block)
         else:
             # kairos 3.1_pre
@@ -1863,6 +1887,8 @@ class ACEWorldDiT(torch.nn.Module):
 
                 if layer_desc == 'GATED':
                     gidx += 1
+                if getattr(torch.version, 'hip', None) is None:
+                    _block.register_full_backward_hook(cacher_hook)
                 _blocks.append(_block)
         self.blocks = nn.ModuleList(_blocks)
         print(f'{self.__class__.__name__} use_seq_parallel: {use_seq_parallel}')

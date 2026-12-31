@@ -81,7 +81,7 @@ def collate_samples(samples):
                 raise ValueError(f'{key} differs inside one batch')
             res[key] = res[key][0]
             passthrough.add(key)
-    if 'video' in res:
+    if getattr(torch.version, 'hip', None) is not None and 'video' in res:
         from kairos.commons.hcu_vlm_fast import try_stack_video_u8
         try_stack_video_u8(res)
         if 'video_u8' in res:
@@ -202,9 +202,11 @@ def main():
     if sampler_type not in samplers:
         raise ValueError(f'unsupported sampler {sampler_type}; use one of {sorted(samplers)}')
     sampler = samplers[sampler_type](dataset=dataset, num_replicas=world_size, rank=rank, **sampler_cfg)
+    _worker_init = None
     if getattr(torch.version, 'hip', None) is not None:
         dl_cfg['pin_memory'] = False
-    dataloader = DataLoader(dataset, sampler=sampler, collate_fn=collate_samples, worker_init_fn=_dataloader_worker_init, **dl_cfg)
+        _worker_init = _dataloader_worker_init
+    dataloader = DataLoader(dataset, sampler=sampler, collate_fn=collate_samples, worker_init_fn=_worker_init, **dl_cfg)
 
     # ------------------------------------------------------------------ model
     pipeline = build_model_pipeline(cfg.pipeline)
@@ -212,7 +214,7 @@ def main():
     optim_cfg = dict(tcfg.optimizer)
     if optim_cfg.pop('type', 'AdamW') != 'AdamW':
         raise ValueError('only AdamW is supported')
-    if torch.cuda.is_available() and 'fused' not in optim_cfg:
+    if getattr(torch.version, 'hip', None) is not None and torch.cuda.is_available() and 'fused' not in optim_cfg:
         optim_cfg['fused'] = True
     optimizer = torch.optim.AdamW(model.trainable_modules(), **optim_cfg)
     # A scheduler prepared by accelerate advances num_processes times per optimizer step,
@@ -240,11 +242,12 @@ def main():
             zo['contiguous_gradients'] = False
             zo['reduce_scatter'] = True
             zo['allgather_partitions'] = True
-            zo['reduce_bucket_size'] = 100_000_000
+            zo['reduce_bucket_size'] = 300_000_000 if int(zo.get('stage', 1)) == 1 else 100_000_000
+            ds_plugin.deepspeed_config['communication_data_type'] = 'bf16'
             zo['allgather_bucket_size'] = 5_000_000_000
     if model.zero3_training:
         raise ValueError('ZeRO-3 is not supported by this trainer; use configs/accelerate/zero1.yaml')
-    if hasattr(model, 'pipe'):
+    if getattr(torch.version, 'hip', None) is not None and hasattr(model, 'pipe'):
         model.pipe._defer_loss_print = True
     model, optimizer, scheduler = accelerator.prepare(model, optimizer, scheduler)
     zero_stage_val = (
@@ -317,7 +320,7 @@ def main():
         dist.barrier()
 
     # ------------------------------------------------------------------ loop
-    defer_finite_check = (os.environ.get('KAIROS_DEFER_FINITE_CHECK', '0') == '1') and (grad_accum > 1)
+    defer_finite_check = (getattr(torch.version, 'hip', None) is not None) and (grad_accum > 1)
     accelerator.print(f'start training (grad_accum={grad_accum}, defer_finite_check={defer_finite_check})')
     losses = deque(maxlen=1000)
     accum_losses = []
@@ -420,13 +423,15 @@ def main():
             rank=rank,
             alloc_gib=torch.cuda.max_memory_allocated() / (1024 ** 3),
             reserved_gib=torch.cuda.max_memory_reserved() / (1024 ** 3),
+            retries=torch.cuda.memory_stats().get('num_alloc_retries', 0),
         )
         gathered = [None] * world_size if rank == 0 else None
+        torch.cuda.empty_cache()
         dist.gather_object(vram_info, gathered, dst=0)
         if rank == 0:
             for item in gathered:
                 print(f"[VRAM] rank {item['rank']}: peak_alloc={item['alloc_gib']:.2f} GiB, "
-                      f"peak_reserved={item['reserved_gib']:.2f} GiB", flush=True)
+                      f"peak_reserved={item['reserved_gib']:.2f} GiB, retries={item.get('retries', 0)}", flush=True)
     metric_logger.close()
 
 

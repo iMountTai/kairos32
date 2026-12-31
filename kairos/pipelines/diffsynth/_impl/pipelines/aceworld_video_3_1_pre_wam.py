@@ -571,7 +571,7 @@ class WanVideoPipelineACE(BasePipeline):
             WanVideoUnit_TeaCache(),
             WanVideoUnit_CfgMerger(),
         ]
-        if getattr(torch.version, 'hip', None) is not None:
+        if int(os.environ.get('KAIROS_VLM_SHARD_GROUPS', '4' if getattr(torch.version, 'hip', None) is not None else '0')) > 0:
             _iv = next(i for i, u in enumerate(self.units) if isinstance(u, WanVideoUnit_InputVideoEmbedder))
             _ip = next(i for i, u in enumerate(self.units) if isinstance(u, WanVideoUnit_PromptEmbedder))
             self.units.insert(_ip, self.units.pop(_iv))
@@ -715,53 +715,52 @@ class WanVideoPipelineACE(BasePipeline):
             if self.timestep_seed:
                 print(f'{dist.get_rank()} || using timestep seed : {self.timestep_seed}')
                 self.timestep_rng.manual_seed(self.timestep_seed)            
-        timestep_id = torch.randint(min_timestep_boundary, max_timestep_boundary, (1,), generator=self.timestep_rng)
-
+        per_sample_ts = os.environ.get('KAIROS_PER_SAMPLE_TIMESTEP', '0') == '1' and bs > 1
         simple_wam = getattr(self, 'simple_wam_cfg', None) or normalize_simple_wam_cfg()
         simple_wam_active = simple_wam['enabled'] and inputs.get("robot_action", None) is not None
         self._simple_wam_pure_step = None
         self._simple_wam_pure_mask = None
         self._simple_wam_pure_mask_dev = None
         self._simple_wam_shared_timestep = None
-        if simple_wam_active:
-            # [sw-per-sample] Official Simple-WAM ('mixed'): one full-noise draw per sample.
-            # Draw only when enabled so disabled runs keep their exact timestep RNG stream.
-            pure = torch.rand(int(inputs["input_latents"].shape[0]), generator=self.timestep_rng) < simple_wam['pure_noise_prob']
-            if bool(pure.all()):
-                timestep_id = torch.argmax(self.scheduler.timesteps).reshape(1)  # whole batch at the endpoint
-                self._simple_wam_pure_step = simple_wam['pure_noise_video_loss_weight']
-            elif bool(pure.any()):
-                self._simple_wam_pure_mask = pure
-
         timesteps_dev, _, _ = self.scheduler._get_schedule_on_device(self.device)
-        timestep = timesteps_dev[int(timestep_id.item())].reshape(1).to(dtype=self.torch_dtype)
 
-        if self._simple_wam_pure_mask is not None:
-            # Mixed batch: drawn samples at the fully-noised endpoint, the rest at the shared timestep.
-            pure_cpu = self._simple_wam_pure_mask
-            if pure_cpu.numel() <= 16:
-                cache = getattr(self, '_pure_mask_gpu_cache', None)
-                if cache is None:
-                    cache = {}
-                    self._pure_mask_gpu_cache = cache
-                key = (self.device, tuple(pure_cpu.tolist()))
-                pure = cache.get(key)
-                if pure is None:
-                    pure = torch.tensor(key[1], dtype=torch.bool, device=self.device)
-                    if len(cache) < 64:
-                        cache[key] = pure
+        if per_sample_ts:
+            timestep_id = torch.randint(min_timestep_boundary, max_timestep_boundary, (bs,), generator=self.timestep_rng)
+            base_timestep = timesteps_dev.index_select(0, timestep_id.to(self.device)).to(dtype=self.torch_dtype)
+            if simple_wam_active:
+                pure_cpu = torch.rand(bs, generator=self.timestep_rng) < simple_wam['pure_noise_prob']
+                self._simple_wam_pure_mask = pure_cpu
+                pure = pure_cpu.to(self.device)
+                self._simple_wam_pure_mask_dev = pure
+                endpoint = timesteps_dev.max().reshape(1).to(dtype=self.torch_dtype)
+                self._simple_wam_shared_timestep = base_timestep
+                timestep = torch.where(pure, endpoint.expand(bs), base_timestep)
             else:
-                pure = pure_cpu.pin_memory().to(self.device, non_blocking=True)
-            self._simple_wam_pure_mask_dev = pure
-            endpoint = timesteps_dev.max().reshape(1).to(dtype=self.torch_dtype)
-            self._simple_wam_shared_timestep = timestep
-            inputs["latents"] = torch.where(
-                pure.view(-1, 1, 1, 1, 1),
-                self.scheduler.add_noise(inputs["input_latents"], inputs["noise"], endpoint),
-                self.scheduler.add_noise(inputs["input_latents"], inputs["noise"], timestep))
-            timestep = torch.where(pure, endpoint.expand(pure.shape[0]), timestep.expand(pure.shape[0]))  # [B]
-        else:
+                timestep = base_timestep
             inputs["latents"] = self.scheduler.add_noise(inputs["input_latents"], inputs["noise"], timestep)
+        else:
+            timestep_id = torch.randint(min_timestep_boundary, max_timestep_boundary, (1,), generator=self.timestep_rng)
+            if simple_wam_active:
+                pure = torch.rand(int(inputs["input_latents"].shape[0]), generator=self.timestep_rng) < simple_wam['pure_noise_prob']
+                if bool(pure.all()):
+                    timestep_id = torch.argmax(self.scheduler.timesteps).reshape(1)
+                    self._simple_wam_pure_step = simple_wam['pure_noise_video_loss_weight']
+                elif bool(pure.any()):
+                    self._simple_wam_pure_mask = pure
+            timestep = timesteps_dev[int(timestep_id.item())].reshape(1).to(dtype=self.torch_dtype)
+            if self._simple_wam_pure_mask is not None:
+                pure_cpu = self._simple_wam_pure_mask
+                pure = pure_cpu.to(self.device)
+                self._simple_wam_pure_mask_dev = pure
+                endpoint = timesteps_dev.max().reshape(1).to(dtype=self.torch_dtype)
+                self._simple_wam_shared_timestep = timestep
+                inputs["latents"] = torch.where(
+                    pure.view(-1, 1, 1, 1, 1),
+                    self.scheduler.add_noise(inputs["input_latents"], inputs["noise"], endpoint),
+                    self.scheduler.add_noise(inputs["input_latents"], inputs["noise"], timestep))
+                timestep = torch.where(pure, endpoint.expand(pure.shape[0]), timestep.expand(pure.shape[0]))
+            else:
+                inputs["latents"] = self.scheduler.add_noise(inputs["input_latents"], inputs["noise"], timestep)
         training_target = self.scheduler.training_target(inputs["input_latents"], inputs["noise"], timestep)
 
         if fix_first_frame_bug:
@@ -795,9 +794,15 @@ class WanVideoPipelineACE(BasePipeline):
                     # reuse the video timestep index so both streams denoise in step
                     timestep_id_action = timestep_id
                 else:
-                    timestep_id_action = torch.randint(min_timestep_boundary_action, max_timestep_boundary_action, (1,), generator=self.timestep_rng)
+                    timestep_id_action = torch.randint(
+                        min_timestep_boundary_action, max_timestep_boundary_action,
+                        (bs,) if per_sample_ts else (1,), generator=self.timestep_rng
+                    )
                 timesteps_act_dev, _, _ = self.scheduler_action._get_schedule_on_device(self.device)
-                timestep_action = timesteps_act_dev[int(timestep_id_action.item())].reshape(1).to(dtype=self.torch_dtype)
+                if per_sample_ts:
+                    timestep_action = timesteps_act_dev.index_select(0, timestep_id_action.to(self.device)).to(dtype=self.torch_dtype)
+                else:
+                    timestep_action = timesteps_act_dev[int(timestep_id_action.item())].reshape(1).to(dtype=self.torch_dtype)
                 action_latents = self.scheduler_action.add_noise(inputs["robot_action"], inputs["noise_action"], timestep_action)
                 if self._uas_input_mask_enabled(inputs.get('action_domain')):
                     # add_noise turned every inactive UAS-256 slot into pure noise; zero them
@@ -844,17 +849,24 @@ class WanVideoPipelineACE(BasePipeline):
                 # UAS cannot read (co_valid all False) and adds an exactly-zero latent loss.
                 # The global pair count also normalizes the latent loss per pair over the whole
                 # batch (DP averages gradients over ranks), independent of which rank holds pairs.
-                _co_handle = getattr(self, '_co_valid_async', None)
-                self._co_valid_async = None
-                if _co_handle is not None:
-                    from kairos.commons.hcu_fast_ops import wait_cpu_allreduce_sum_scalar
-                    global_cnt = wait_cpu_allreduce_sum_scalar(_co_handle)
+                if getattr(torch.version, 'hip', None) is not None:
+                    _co_handle = getattr(self, '_co_valid_async', None)
+                    self._co_valid_async = None
+                    if _co_handle is not None:
+                        from kairos.commons.hcu_fast_ops import wait_cpu_allreduce_sum_scalar
+                        global_cnt = wait_cpu_allreduce_sum_scalar(_co_handle)
+                    else:
+                        from kairos.commons.hcu_fast_ops import cpu_allreduce_sum_scalar
+                        global_cnt = cpu_allreduce_sum_scalar(float(co_valid.sum().item()))
+                    co_active = global_cnt > 0.0
+                    if co_active:
+                        co_loss_scale = dist.get_world_size() / global_cnt
                 else:
-                    from kairos.commons.hcu_fast_ops import cpu_allreduce_sum_scalar
-                    global_cnt = cpu_allreduce_sum_scalar(float(co_valid.sum().item()))
-                co_active = global_cnt > 0.0
-                if co_active:
-                    co_loss_scale = dist.get_world_size() / global_cnt
+                    count = torch.tensor([float(co_valid.sum())], device=self.device)
+                    dist.all_reduce(count, op=dist.ReduceOp.SUM)
+                    co_active = bool(count.item() > 0)
+                    if co_active:
+                        co_loss_scale = dist.get_world_size() / count.item()
             if co_active and not action_scheme.get("noise", True):
                 raise ValueError("co-denoise requires a noised action stream")
         if co_active:
@@ -1168,9 +1180,10 @@ class WanVideoPipelineACE(BasePipeline):
                 mask = mask_cpu
             # Simple-WAM mixed batch [B]: pure-noise weight for drawn samples, the scheduler weight otherwise.
             shared = torch.as_tensor(self.scheduler.training_weight(self._simple_wam_shared_timestep),
-                                     dtype=torch.float32, device=mask.device).reshape(())
+                                     dtype=torch.float32, device=mask.device)
+            shared = shared.reshape(()).expand(mask.shape[0]) if shared.numel() == 1 else shared.reshape(-1)
             pure_w = float((getattr(self, 'simple_wam_cfg', None) or normalize_simple_wam_cfg())['pure_noise_video_loss_weight'])
-            return torch.where(mask, torch.full((mask.shape[0],), pure_w, device=mask.device, dtype=torch.float32), shared.expand(mask.shape[0]))
+            return torch.where(mask, torch.full((mask.shape[0],), pure_w, device=mask.device, dtype=torch.float32), shared)
         weight = self.scheduler.training_weight(timestep)
         pure = getattr(self, '_simple_wam_pure_step', None)
         if pure is not None:
@@ -2982,7 +2995,7 @@ class WanVideoPipelineACE(BasePipeline):
             except:
                 pass
             videos = np.zeros((len(videos), 1, h, w, 3), dtype=np.uint8)
-        if pattern == "B C T H W":
+        if getattr(torch.version, 'hip', None) is not None and pattern == "B C T H W":
             videos = torch.from_numpy(videos).to(device=device or self.device, non_blocking=True)
             videos = videos.to(dtype=torch_dtype or self.torch_dtype).mul_((max_value - min_value) / 255.0).add_(min_value)
             return videos.permute(0, 4, 1, 2, 3)
@@ -3053,7 +3066,7 @@ class WanVideoUnit_InputVideoEmbedder(PipelineUnit):
         if input_video is None:
             return {"latents": noise}
         pipe.load_models_to_device(["vae"])
-        _vid_u8 = getattr(pipe, '_fast_video_u8', None)
+        _vid_u8 = getattr(pipe, '_fast_video_u8', None) if getattr(torch.version, 'hip', None) is not None else None
         if _vid_u8 is not None and _vid_u8.ndim == 5 and _vid_u8.shape[0] == len(input_video):
             input_video = pipe.preprocess_video(_vid_u8)
         else:
@@ -3114,7 +3127,8 @@ class WanVideoUnit_PromptEmbedder(PipelineUnit):
         if isinstance(vlm_input_image, torch.Tensor) and vlm_input_image.ndim == 4:
             _vlm_imgs = vlm_input_image
         elif (
-            vlm_input_image is not None
+            getattr(torch.version, 'hip', None) is not None
+            and vlm_input_image is not None
             and getattr(pipe, '_fast_video_u8_first_frame_ok', False)
             and getattr(pipe, '_fast_video_u8', None) is not None
         ):

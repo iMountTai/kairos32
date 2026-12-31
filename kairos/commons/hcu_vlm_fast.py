@@ -55,7 +55,7 @@ def patch_visual_patch_embed_linear(text_encoder) -> None:
     pe._fast_linear_patched = True
 
 
-def setup_vlm_double_buf_shard(wrapper, device, dtype, num_groups: int = 16) -> bool:
+def setup_vlm_double_buf_shard(wrapper, device, dtype, num_groups: int = 16, keep_visual: bool = False, keep_layers: int = 0) -> bool:
     """Shard frozen Qwen3.5 LM layers, embed_tokens, and visual encoder across DP ranks with double-buffered prefetch.
 
     Mathematically identical to unsharded forward (max_diff = 0.0). Automatically skipped when world_size <= 1.
@@ -72,7 +72,42 @@ def setup_vlm_double_buf_shard(wrapper, device, dtype, num_groups: int = 16) -> 
     n_layers = len(layers)
     if n_layers == 0:
         return False
-    num_groups = max(1, min(int(num_groups), n_layers))
+    # Special mode: num_groups <= 0 -> keep visual + all LM layers resident on GPU, offload ONLY embed_tokens to CPU!
+    if int(num_groups) <= 0:
+        for name, sub in m.named_children():
+            if name == "language_model":
+                for lname, lsub in sub.named_children():
+                    if lname != "embed_tokens":
+                        lsub.to(device=device, dtype=dtype)
+            else:
+                sub.to(device=device, dtype=dtype)
+        if hasattr(m.language_model, "embed_tokens"):
+            emb = m.language_model.embed_tokens
+            w_cpu = emb.weight.detach().to(device="cpu", dtype=dtype).contiguous()
+            emb.weight.data = w_cpu
+            def _cpu_embed_forward_unsharded(input_ids: torch.Tensor) -> torch.Tensor:
+                ids_cpu = getattr(wrapper, "_cpu_input_ids", None)
+                wrapper._cpu_input_ids = None
+                if ids_cpu is None or ids_cpu.is_cuda or ids_cpu.shape != input_ids.shape:
+                    ids_cpu = input_ids.detach().to(device="cpu", dtype=torch.long)
+                elif ids_cpu.dtype != torch.long:
+                    ids_cpu = ids_cpu.long()
+                out_cpu = F.embedding(ids_cpu, emb.weight)
+                return out_cpu.to(device=input_ids.device, dtype=dtype, non_blocking=True)
+            emb.forward = _cpu_embed_forward_unsharded
+        wrapper._fast_sharded = True
+        torch.cuda.empty_cache()
+        if rank == 0:
+            alloc_gb = torch.cuda.memory_allocated() / (1024 ** 3)
+            print(f"[VLM-SHARD] unsharded (visual+all {n_layers} LM layers resident, embed_tokens=CPU, cur_alloc={alloc_gb:.2f} GiB)", flush=True)
+        return True
+
+    keep_layers = max(0, min(int(keep_layers), n_layers - 1))
+    if keep_layers > 0:
+        for lyr in layers[:keep_layers]:
+            lyr.to(device=device, dtype=dtype)
+    shard_layers = layers[keep_layers:]
+    num_groups = max(1, min(int(num_groups), len(shard_layers)))
 
     own_stream = [None]
 
@@ -88,7 +123,7 @@ def setup_vlm_double_buf_shard(wrapper, device, dtype, num_groups: int = 16) -> 
 
     # Shard frozen visual encoder weights into a single flat shard reconstructed on demand
     vis_state = None
-    if hasattr(m, "visual"):
+    if hasattr(m, "visual") and not keep_visual:
         vis_params = list(m.visual.parameters())
         vis_total = sum(p.numel() for p in vis_params)
         if vis_total > 0:
@@ -144,12 +179,13 @@ def setup_vlm_double_buf_shard(wrapper, device, dtype, num_groups: int = 16) -> 
 
     # Partition LM layers into num_groups flat shards
     groups = []
-    base = n_layers // num_groups
-    rem = n_layers % num_groups
+    n_sh = len(shard_layers)
+    base = n_sh // num_groups
+    rem = n_sh % num_groups
     idx = 0
     for g in range(num_groups):
         sz = base + (1 if g < rem else 0)
-        groups.append(layers[idx : idx + sz])
+        groups.append(shard_layers[idx : idx + sz])
         idx += sz
 
     shards = []
@@ -338,6 +374,7 @@ def fast_qwen_tensor_encode(wrapper, prompt_list, images_u8: torch.Tensor, devic
     tok_out = wrapper.processor.tokenizer(
         chat_texts,
         padding=True,
+        pad_to_multiple_of=32,
         truncation=True,
         max_length=wrapper.tokenizer_max_length,
         return_tensors="pt",

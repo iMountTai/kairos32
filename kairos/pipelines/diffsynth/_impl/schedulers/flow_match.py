@@ -118,6 +118,17 @@ class FlowMatchScheduler():
         return entry
 
     def add_noise(self, original_samples, noise, timestep):
+        if isinstance(timestep, torch.Tensor) and timestep.numel() > 1:
+            ts = timestep.reshape(-1)
+            if ts.device.type != "cpu":
+                timesteps_dev, sigmas_dev, _ = self._get_schedule_on_device(ts.device)
+                timestep_ids = torch.argmin((timesteps_dev.unsqueeze(0) - ts.unsqueeze(1)).abs(), dim=1)
+                sigma = sigmas_dev.index_select(0, timestep_ids).to(device=original_samples.device)
+            else:
+                timestep_ids = torch.argmin((self.timesteps.unsqueeze(0) - ts.unsqueeze(1)).abs(), dim=1)
+                sigma = self.sigmas.index_select(0, timestep_ids).to(device=original_samples.device)
+            sigma = sigma.view([-1] + [1] * (original_samples.ndim - 1))
+            return ((1 - sigma).to(dtype=original_samples.dtype) * original_samples + sigma.to(dtype=original_samples.dtype) * noise)
         if isinstance(timestep, torch.Tensor) and timestep.device.type != "cpu":
             timesteps_dev, sigmas_dev, _ = self._get_schedule_on_device(timestep.device)
             timestep_id = torch.argmin((timesteps_dev - timestep).abs())
@@ -137,6 +148,14 @@ class FlowMatchScheduler():
 
 
     def training_weight(self, timestep):
+        if isinstance(timestep, torch.Tensor) and timestep.numel() > 1:
+            ts = timestep.reshape(-1)
+            timesteps_dev, _, weights_dev = self._get_schedule_on_device(ts.device)
+            if weights_dev is not None:
+                timestep_ids = torch.argmin((timesteps_dev.unsqueeze(0) - ts.unsqueeze(1)).abs(), dim=1)
+                return weights_dev.index_select(0, timestep_ids)
+            timestep_ids = torch.argmin((self.timesteps.unsqueeze(0) - ts.to(self.timesteps.device).unsqueeze(1)).abs(), dim=1)
+            return self.linear_timesteps_weights.index_select(0, timestep_ids)
         if isinstance(timestep, torch.Tensor):
             timesteps_dev, _, weights_dev = self._get_schedule_on_device(timestep.device)
             if weights_dev is not None:

@@ -1,5 +1,4 @@
 import importlib
-import os
 import numbers
 
 import torch
@@ -941,7 +940,7 @@ class FusedRMSNorm(torch.nn.Module):
             init.ones_(self.weight)
 
     def forward(self, input):
-        if input.is_cuda and self.tp_group is None:
+        if getattr(torch.version, 'hip', None) is not None and input.is_cuda and self.tp_group is None:
             w = self.weight
             if w is not None and w.dtype != input.dtype:
                 w = w.to(dtype=input.dtype)

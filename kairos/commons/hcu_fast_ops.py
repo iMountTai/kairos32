@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections import deque
 
 import torch
@@ -15,6 +14,9 @@ _ORIG_REDUCE_IPG_GRADS = None
 _ORIG_IPG_EPILOGUE = None
 _ORIG_HAS_OVERFLOW = None
 _ORIG_ALL_GATHER_DP_GROUPS = None
+_ORIG_BACKWARD_PROLOGUE = None
+_ORIG_COUNT_USED_PARAMS = None
+_USED_PARAM_COUNT_CACHE = {}
 _INSTALLED = False
 
 _CPU_GLOO_GROUP = None
@@ -186,14 +188,14 @@ def fast_reduce_ipg_grads(self, comm_dtype=None):
     stream = getattr(self, "reduction_stream", None)
     if (
         not (is_hcu())
-        or not getattr(self, "partition_gradients", False)
+        or (not getattr(self, "partition_gradients", False) and not (self.is_gradient_accumulation_boundary() if callable(self.is_gradient_accumulation_boundary) else bool(self.is_gradient_accumulation_boundary)))
         or getattr(self, "contiguous_gradients", False)
         or not getattr(self, "overlap_comm", False)
         or getattr(self, "cpu_offload", False)
         or stream is None
         or getattr(self, "sequence_parallel_size", 1) > 1
     ):
-        return _ORIG_REDUCE_IPG_GRADS(self, comm_dtype=comm_dtype)
+        return _ORIG_REDUCE_IPG_GRADS(self) if comm_dtype is None else _ORIG_REDUCE_IPG_GRADS(self, comm_dtype=comm_dtype)
 
     from deepspeed.runtime.zero.stage_1_and_2 import sort_dtypes
 
@@ -203,14 +205,27 @@ def fast_reduce_ipg_grads(self, comm_dtype=None):
     my_rank = dist.get_rank(group=pg)
     world_size = dist.get_world_size(group=pg)
 
+    ring = 3
+    max_inflight = 6
+    ring_slot = getattr(self, "_hcu_ring_slot", 0) % ring
+    self._hcu_ring_slot = (ring_slot + 1) % ring
+
+    ring_evs = getattr(self, "_hcu_ring_evs", None)
+    if ring_evs is None or len(ring_evs) != ring:
+        ring_evs = [None] * ring
+        self._hcu_ring_evs = ring_evs
+
     def _get_static_buf(tot_numel, dtype, dev):
-        key = (dtype, dev)
+        key = (ring_slot, dtype, dev)
         cache = getattr(self, "_hcu_static_flat_bufs", None)
         if cache is None:
             cache = {}
             self._hcu_static_flat_bufs = cache
         buf = cache.get(key)
         if buf is None or buf.numel() < tot_numel:
+            prev_ev = ring_evs[ring_slot]
+            if prev_ev is not None and not prev_ev.query():
+                prev_ev.synchronize()
             alloc_size = max(tot_numel, int(getattr(self, "reduce_bucket_size", 100_000_000)))
             buf = torch.empty(alloc_size, dtype=dtype, device=dev)
             cache[key] = buf
@@ -229,7 +244,13 @@ def fast_reduce_ipg_grads(self, comm_dtype=None):
     if inflight is None:
         inflight = deque()
         self._hcu_inflight_buckets = inflight
-    while inflight:
+    # Non-blocking lazy release of already-completed buckets (zero CPU sync!)
+    while inflight and inflight[0][0].query():
+        _, old_params = inflight.popleft()
+        for param in old_params:
+            self.clear_grad_attribute(param)
+    # Backpressure only if queue exceeds max_inflight (prevents unbounded VRAM growth)
+    while len(inflight) >= max_inflight:
         old_ev, old_params = inflight.popleft()
         if not old_ev.query():
             old_ev.synchronize()
@@ -248,6 +269,8 @@ def fast_reduce_ipg_grads(self, comm_dtype=None):
                 _get_static_buf(tot_n, dt, dev)
 
     stream.wait_stream(compute_stream)
+    if ring_evs[ring_slot] is not None:
+        stream.wait_event(ring_evs[ring_slot])
 
     cur_nonowned = []
     with torch.cuda.stream(stream):
@@ -260,12 +283,24 @@ def fast_reduce_ipg_grads(self, comm_dtype=None):
             dev = bucket.grads[0].device
             by_dst = {}
             shared_params = []
+            if my_rank == 0 and not getattr(self, "_hcu_logged_reduce_cfg", False):
+                self._hcu_logged_reduce_cfg = True
+                print(
+                    f"[HCU-ZERO] partition_grads={getattr(self, 'partition_gradients', None)} "
+                    f"use_grad_accum_attr={getattr(self, 'use_grad_accum_attribute', None)} "
+                    f"dtype={getattr(self, 'dtype', None)} grad_accum_dtype={getattr(self, 'gradient_accumulation_dtype', None)} "
+                    f"comm_dt={dt} g_dt={g_dt} ring={ring} "
+                    f"bucket={getattr(self, 'reduce_bucket_size', None)}",
+                    flush=True,
+                )
+            _use_ga_attr = getattr(self, "use_grad_accum_attribute", False)
             for (g_idx, p_idx, pid), g in zip(bucket.params, bucket.grads):
                 pids = self.param_to_partition_ids[g_idx][pid]
+                param_obj = self.bit16_groups[g_idx][p_idx]
                 if len(pids) == 1:
-                    by_dst.setdefault(pids[0], []).append((pid, g))
+                    by_dst.setdefault(pids[0], []).append((param_obj, g))
                 else:
-                    shared_params.append((pids, pid, g))
+                    shared_params.append((pids, param_obj, g))
 
             for dst in sorted(by_dst.keys()):
                 items = by_dst[dst]
@@ -275,16 +310,20 @@ def fast_reduce_ipg_grads(self, comm_dtype=None):
                 buf = _get_static_buf(tot_n, dt, dev) if dt != g_dt else flat
                 if dt != g_dt:
                     buf.copy_(flat)
-                if self.gradient_average:
+                if getattr(self, "gradient_average", True):
                     buf.div_(float(world_size))
                 dist.reduce(buf, dst=dist.get_global_rank(pg, dst), group=pg)
                 if my_rank == dst:
-                    if dt != g_dt:
+                    src_flat = buf if (dt == g_dt or _use_ga_attr) else flat
+                    if not _use_ga_attr and dt != g_dt:
                         flat.copy_(buf)
                     offset = 0
-                    for _, g in items:
+                    for param_obj, g in items:
                         numel = g.numel()
-                        g.copy_(flat.narrow(0, offset, numel).view_as(g))
+                        dst_g = self.get_param_gradient_attribute(param_obj) if _use_ga_attr else g
+                        if dst_g is None:
+                            dst_g = g
+                        dst_g.copy_(src_flat.narrow(0, offset, numel).view_as(dst_g))
                         offset += numel
 
             if shared_params:
@@ -294,17 +333,21 @@ def fast_reduce_ipg_grads(self, comm_dtype=None):
                 buf = _get_static_buf(tot_n, dt, dev) if dt != g_dt else flat
                 if dt != g_dt:
                     buf.copy_(flat)
-                if self.gradient_average:
+                if getattr(self, "gradient_average", True):
                     buf.div_(float(world_size))
                 dist.all_reduce(buf, group=pg)
                 if any(my_rank in pids for pids, _, _ in shared_params):
-                    if dt != g_dt:
+                    src_flat = buf if (dt == g_dt or _use_ga_attr) else flat
+                    if not _use_ga_attr and dt != g_dt:
                         flat.copy_(buf)
                     offset = 0
-                    for pids, _, g in shared_params:
+                    for pids, param_obj, g in shared_params:
                         numel = g.numel()
                         if my_rank in pids:
-                            g.copy_(flat.narrow(0, offset, numel).view_as(g))
+                            dst_g = self.get_param_gradient_attribute(param_obj) if _use_ga_attr else g
+                            if dst_g is None:
+                                dst_g = g
+                            dst_g.copy_(src_flat.narrow(0, offset, numel).view_as(dst_g))
                         offset += numel
 
             for g_idx, p_idx, pid in bucket.params:
@@ -316,6 +359,7 @@ def fast_reduce_ipg_grads(self, comm_dtype=None):
 
     ev = torch.cuda.Event()
     ev.record(stream)
+    ring_evs[ring_slot] = ev
     inflight.append((ev, cur_nonowned))
 
 
@@ -356,7 +400,7 @@ def fast_independent_gradient_partition_epilogue(self):
                 )
                 if self.all_grad_tensors[i]:
                     torch._foreach_add_(self.all_grad_tensors[i], avg_new)
-            if self.is_gradient_accumulation_boundary():
+            if (self.is_gradient_accumulation_boundary() if callable(self.is_gradient_accumulation_boundary) else bool(self.is_gradient_accumulation_boundary)):
                 self.averaged_gradients[i] = self.get_flat_partition(
                     self.params_in_partition[i],
                     self.first_offset[i],
@@ -369,7 +413,10 @@ def fast_independent_gradient_partition_epilogue(self):
                 self.all_grad_tensors[i] = None
 
     self._release_ipg_buffers()
-    self._clear_param_grad_only()
+    if hasattr(self, '_clear_param_grad_only'):
+        self._clear_param_grad_only()
+    else:
+        self.zero_grad(set_to_none=True)
     self._epilogue_ran_this_backward = True
 
 
@@ -378,7 +425,7 @@ def fast_has_overflow(self, partition_gradients=True):
     self._hcu_cached_grad_norm = None
     if (
         not (is_hcu())
-        or not partition_gradients
+        or not getattr(self, "averaged_gradients", None)
         or getattr(self, "cpu_offload", False)
         or getattr(self, "has_moe_layers", False)
         or getattr(self, "model_parallel_rank", 0) != 0
@@ -473,10 +520,35 @@ def fast_get_grad_norm_direct(self, gradients, params, norm_type=2):
     return total_norm ** 0.5
 
 
+def fast_count_used_parameters_in_backward(params):
+    """Cache constant used-parameter count on HCU to eliminate ~54 ms/step view_as CPU bubble in DS 0.19.x."""
+    key = (id(params), len(params))
+    entry = _USED_PARAM_COUNT_CACHE.get(key)
+    if entry is not None and entry[1] >= 2:
+        return entry[0]
+    cnt = _ORIG_COUNT_USED_PARAMS(params)
+    if cnt > 0:
+        if entry is not None and entry[0] == cnt:
+            _USED_PARAM_COUNT_CACHE[key] = (cnt, entry[1] + 1)
+            if entry[1] + 1 == 2 and (not dist.is_initialized() or dist.get_rank() == 0):
+                print(f"[fast-ops] cached count_used_parameters_in_backward={cnt}/{len(params)}", flush=True)
+        else:
+            _USED_PARAM_COUNT_CACHE[key] = (cnt, 1)
+    return cnt
+
+
+def _fast_backward_prologue(self, *args, **kwargs):
+    # Fix upstream DeepSpeed 0.17.x ZeRO-1 + overlap_comm + GA>1 bug (dual 0.17.x / 0.19.x signature):
+    opt = getattr(self, "optimizer", None)
+    if opt is not None and hasattr(opt, "is_gradient_accumulation_boundary") and not callable(opt.is_gradient_accumulation_boundary):
+        opt.is_gradient_accumulation_boundary = self.is_gradient_accumulation_boundary()
+    return _ORIG_BACKWARD_PROLOGUE(self, *args, **kwargs)
+
+
 def install():
     """Install HCU-specific runtime patches; strict no-op on NVIDIA CUDA / CPU."""
     global _ORIG_C_FLATTEN, _ORIG_GET_GRAD_NORM_DIRECT, _ORIG_ALLREDUCE_AND_COPY
-    global _ORIG_REDUCE_IPG_GRADS, _ORIG_IPG_EPILOGUE, _ORIG_HAS_OVERFLOW, _ORIG_ALL_GATHER_DP_GROUPS
+    global _ORIG_REDUCE_IPG_GRADS, _ORIG_IPG_EPILOGUE, _ORIG_HAS_OVERFLOW, _ORIG_ALL_GATHER_DP_GROUPS, _ORIG_BACKWARD_PROLOGUE, _ORIG_COUNT_USED_PARAMS
     global _INSTALLED
     if _INSTALLED or not is_hcu():
         return
@@ -504,6 +576,13 @@ def install():
         ds_z12.DeepSpeedZeroOptimizer.has_overflow = fast_has_overflow
         _ORIG_ALL_GATHER_DP_GROUPS = ds_z12.all_gather_dp_groups
         ds_z12.all_gather_dp_groups = fast_all_gather_dp_groups
+        if hasattr(ds_z12, 'count_used_parameters_in_backward'):
+            _ORIG_COUNT_USED_PARAMS = ds_z12.count_used_parameters_in_backward
+            ds_z12.count_used_parameters_in_backward = fast_count_used_parameters_in_backward
+        import deepspeed.runtime.engine as ds_eng
+        if hasattr(ds_eng.DeepSpeedEngine, '_backward_prologue'):
+            _ORIG_BACKWARD_PROLOGUE = ds_eng.DeepSpeedEngine._backward_prologue
+            ds_eng.DeepSpeedEngine._backward_prologue = _fast_backward_prologue
     except Exception:
         pass
     _INSTALLED = True

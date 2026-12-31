@@ -141,7 +141,7 @@ class GpuShardedEMA:
             if missing:
                 raise ValueError(f'EMA keys/shapes differ from the model: {missing[:5]}')
             lo, hi, self.parts = _portions(self.schema, self.rank, self.count)
-            self._cpu_offload = (getattr(torch.version, 'hip', None) is not None and self.count > 1)
+            self._cpu_offload = (getattr(torch.version, 'hip', None) is not None and self.count > 1 and os.environ.get('KAIROS_EMA_CPU_OFFLOAD', '0') == '1')
             if self._cpu_offload:
                 self.shadow = torch.empty(hi - lo, device='cpu', dtype=torch.float32, pin_memory=True)
             else:
@@ -228,7 +228,13 @@ class GpuShardedEMA:
             self.updates += 1
             return
         if self.targets:
-            # Chunked FP32 update: avoids materializing a 2.65 GiB temporary list all at once
+            if getattr(torch.version, 'hip', None) is None:
+                values = [p.detach().view(-1)[a:b].float() for p, a, b in self.sources]
+                torch._foreach_mul_(self.targets, self.decay)
+                torch._foreach_add_(self.targets, values, alpha=1.0 - self.decay)
+                self.updates += 1
+                return
+            # Chunked FP32 update on HCU: avoids materializing a 2.65 GiB temporary list all at once
             # (prevents HIPCachingAllocator OOM retries when VRAM headroom is tight).
             decay = self.decay
             one_minus = 1.0 - decay

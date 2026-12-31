@@ -616,7 +616,7 @@ class WanTrainingModule(DiffusionTrainingModule):
         for module in [self.pipe.dit, self.pipe.vae]:
             if module is not None:
                 module.to(memory_format=memory_format, **self.tensor_kwargs)
-        if getattr(self, 'exec_mode', 'train') == 'train' and getattr(self.pipe, 'vae', None) is not None and hasattr(self.pipe.vae, 'model'):
+        if getattr(torch.version, 'hip', None) is not None and getattr(self, 'exec_mode', 'train') == 'train' and getattr(self.pipe, 'vae', None) is not None and hasattr(self.pipe.vae, 'model'):
             for _sub_name in ('decoder', 'conv2'):
                 _sub = getattr(self.pipe.vae.model, _sub_name, None)
                 if _sub is not None:
@@ -1279,33 +1279,36 @@ class WanTrainingModule(DiffusionTrainingModule):
         # debug code
         # *********************************************
         device = torch.cuda.current_device()
-        _cpu_meta_keys = ('vae_input_fps', 'video_fps', 'action_input_fps', 'action_start_frame_offset', 'co_latent_valid')
-        _v_u8 = data.get('video_u8', None)
-        _v_u8_gpu = None
-        if isinstance(_v_u8, torch.Tensor) and not _v_u8.is_cuda:
-            _pin = getattr(self, '_static_pin_video_u8', None)
-            if _pin is None or _pin.shape != _v_u8.shape or _pin.dtype != _v_u8.dtype:
-                _pin = torch.empty(_v_u8.shape, dtype=_v_u8.dtype, pin_memory=True)
-                self._static_pin_video_u8 = _pin
-            _pin.copy_(_v_u8)
-            _v_u8_gpu = _pin.to(device, non_blocking=True)
-        data = {
-            k: (
-                _v_u8_gpu
-                if (k == 'video_u8' and _v_u8_gpu is not None)
-                else (v.to(device, non_blocking=True) if (isinstance(v, torch.Tensor) and k not in _cpu_meta_keys) else v)
-            )
-            for k, v in data.items()
-        }
-        self.pipe._co_valid_async = None
-        if data.get('co_latent_valid', None) is not None and data.get('co_latent_action', None) is not None:
-            if torch.distributed.is_available() and torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
-                _cv = torch.as_tensor(data['co_latent_valid']).reshape(-1).bool()
-                if not _cv.is_cuda:
-                    from kairos.commons.hcu_fast_ops import cpu_allreduce_sum_scalar_async
-                    self.pipe._co_valid_async = cpu_allreduce_sum_scalar_async(float(_cv.sum().item()))
-        self.pipe._fast_video_u8 = data.get('video_u8', None)
-        self.pipe._fast_video_u8_first_frame_ok = (self.pipe._fast_video_u8 is not None and data.get('wam_ar_input_image', None) is None)
+        if getattr(torch.version, 'hip', None) is not None:
+            _cpu_meta_keys = ('vae_input_fps', 'video_fps', 'action_input_fps', 'action_start_frame_offset', 'co_latent_valid')
+            _v_u8 = data.get('video_u8', None)
+            _v_u8_gpu = None
+            if isinstance(_v_u8, torch.Tensor) and not _v_u8.is_cuda:
+                _pin = getattr(self, '_static_pin_video_u8', None)
+                if _pin is None or _pin.shape != _v_u8.shape or _pin.dtype != _v_u8.dtype:
+                    _pin = torch.empty(_v_u8.shape, dtype=_v_u8.dtype, pin_memory=True)
+                    self._static_pin_video_u8 = _pin
+                _pin.copy_(_v_u8)
+                _v_u8_gpu = _pin.to(device, non_blocking=True)
+            data = {
+                k: (
+                    _v_u8_gpu
+                    if (k == 'video_u8' and _v_u8_gpu is not None)
+                    else (v.to(device, non_blocking=True) if (isinstance(v, torch.Tensor) and k not in _cpu_meta_keys) else v)
+                )
+                for k, v in data.items()
+            }
+            self.pipe._co_valid_async = None
+            if data.get('co_latent_valid', None) is not None and data.get('co_latent_action', None) is not None:
+                if torch.distributed.is_available() and torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+                    _cv = torch.as_tensor(data['co_latent_valid']).reshape(-1).bool()
+                    if not _cv.is_cuda:
+                        from kairos.commons.hcu_fast_ops import cpu_allreduce_sum_scalar_async
+                        self.pipe._co_valid_async = cpu_allreduce_sum_scalar_async(float(_cv.sum().item()))
+            self.pipe._fast_video_u8 = data.get('video_u8', None)
+            self.pipe._fast_video_u8_first_frame_ok = (self.pipe._fast_video_u8 is not None and data.get('wam_ar_input_image', None) is None)
+        else:
+            data = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in data.items()}
 
         if hasattr(self.pipe,'use_offloaded_feature') and self.pipe.use_offloaded_feature:
             BS = len(data['feature_input_latents'])

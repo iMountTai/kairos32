@@ -50,11 +50,12 @@ class Qwen3_5_TextEncoder(nn.Module):
         print('RNV: kairos_rm_sys_prompt_in_vlm: {}'.format(self.kairos_rm_sys_prompt_in_vlm))
         print('RNV: kairos_drop_img_in_vlm: {}'.format(self.kairos_drop_img_in_vlm))
 
-        self._skip_lm_head = True
+        self._skip_lm_head = getattr(torch.version, "hip", None) is not None
         self.text_encoder = Qwen3_5ForConditionalGeneration.from_pretrained(pretrain_path, dtype=dtype)
-        if hasattr(self.text_encoder, 'lm_head'):
-            self.text_encoder.lm_head = nn.Identity()
-        patch_visual_patch_embed_linear(self.text_encoder)
+        if self._skip_lm_head:
+            if hasattr(self.text_encoder, 'lm_head'):
+                self.text_encoder.lm_head = nn.Identity()
+            patch_visual_patch_embed_linear(self.text_encoder)
         print('Loading text tokenizer (Qwen3_5Tokenizer)')
         self.tokenizer = AutoTokenizer.from_pretrained(pretrain_path)
 
@@ -203,7 +204,10 @@ class Qwen3_5_TextEncoder(nn.Module):
         device = device or torch.device("cuda")
         dtype = dtype or self.text_encoder.dtype
         if not getattr(self, "_fast_sharded", False) and getattr(torch.version, "hip", None) is not None and str(device).startswith("cuda"):
-            setup_vlm_double_buf_shard(self, device, dtype, num_groups=16)
+            _vlm_ng = int(os.environ.get("KAIROS_VLM_SHARD_GROUPS", "4"))
+            setup_vlm_double_buf_shard(self, device, dtype, num_groups=_vlm_ng, keep_visual=True, keep_layers=0)
+            from kairos.commons.hcu_gfx936_kernels import setup_vlm_aiter_boltops
+            setup_vlm_aiter_boltops(self, device, dtype, num_resident_layers=(32 if _vlm_ng <= 0 else 0))
         if not getattr(self, "_fast_sharded", False) and next(self.text_encoder.parameters()).device != device:
             self.text_encoder.to(device=device, dtype=dtype)
 

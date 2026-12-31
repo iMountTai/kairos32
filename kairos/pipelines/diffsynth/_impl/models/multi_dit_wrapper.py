@@ -184,10 +184,17 @@ def real_flash_attention(
             if torch.compiler.is_compiling()
             else flex_attn_compiled
         )
+        _hcu_flex_opts = getattr(torch.version, "hip", None) is not None
         if needs_short_backward:
+            _kopts = (
+                {"FORCE_USE_FLEX_ATTENTION": True, "BLOCK_M": 64, "BLOCK_N": 128, "BLOCK_M1": 16, "BLOCK_M2": 32, "BLOCK_N1": 32, "BLOCK_N2": 16}
+                if _hcu_flex_opts else {"FORCE_USE_FLEX_ATTENTION": True}
+            )
+            x = _flex_fn(query=q, key=k, value=v, block_mask=ctx_mask, kernel_options=_kopts)
+        elif _hcu_flex_opts:
             x = _flex_fn(
                 query=q, key=k, value=v, block_mask=ctx_mask,
-                kernel_options={"FORCE_USE_FLEX_ATTENTION": True},
+                kernel_options={"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_M1": 32, "BLOCK_M2": 64, "BLOCK_N1": 64, "BLOCK_N2": 32},
             )
         else:
             x = _flex_fn(query=q, key=k, value=v, block_mask=ctx_mask)
@@ -1625,7 +1632,8 @@ def mot_dit_blocks_forward(
         }
     compile_mode = 'default'
 
-    ckpt_layers_env = os.environ.get('KAIROS_GRAD_CKPT_LAYERS', '')
+    _default_ckpt = '0' if getattr(torch.version, 'hip', None) is not None else ''
+    ckpt_layers_env = os.environ.get('KAIROS_GRAD_CKPT_LAYERS', _default_ckpt)
     ckpt_layers = int(ckpt_layers_env) if ckpt_layers_env else num_layers
     for layer_idx in range(num_layers):
         layer_use_ckpt = bool(use_gradient_checkpointing) and (layer_idx < ckpt_layers)

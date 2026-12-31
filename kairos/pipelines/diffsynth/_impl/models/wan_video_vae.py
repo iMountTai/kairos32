@@ -72,6 +72,11 @@ class CausalConv3d(nn.Conv3d):
 
     def forward(self, x, cache_x=None, pre_tpad=False):
         if _vae_fast_enabled() and x.is_cuda:
+            if cache_x is None:
+                from kairos.commons.hcu_gfx936_kernels import causal_conv3d_gfx936_forward
+                _fast_out = causal_conv3d_gfx936_forward(self, x, pre_tpad=pre_tpad)
+                if _fast_out is not None:
+                    return _fast_out
             pW_l, pW_r, pH_l, pH_r, pT_l, pT_r = self._padding
             if cache_x is not None and pT_l > 0:
                 cache_x = cache_x.to(x.device)
@@ -210,7 +215,7 @@ class Resample(nn.Module):
                                     3)
                     x = x.reshape(b, c, t * 2, h, w)
         t = x.shape[2]
-        if x.ndim == 5 and x.stride(1) == 1:
+        if _vae_fast_enabled() and x.ndim == 5 and x.stride(1) == 1:
             x, b_cur, t_cur = _5d_to_4d_nhwc(x)
             x = self.resample(x)
             x = _4d_to_5d_ndhwc(x, b_cur, t_cur)
@@ -354,12 +359,14 @@ class ResidualBlock(nn.Module):
                 and isinstance(layers[4], nn.SiLU)
                 and isinstance(layers[6], CausalConv3d)
             ):
-                from kairos.commons.hcu_vae_fast import fused_ndhwc_rmsnorm
-                tpad0 = layers[2]._padding[4]
-                x = fused_ndhwc_rmsnorm(x, layers[0].gamma, layers[0].scale, apply_silu=True, t_pad=tpad0)
+                from kairos.commons.hcu_gfx936_kernels import fused_ndhwc_rmsnorm_v2 as _rms_fn
+                _skip_tpad0 = layers[2].in_channels >= 512 and (x.shape[3] * x.shape[4]) <= 2048 and layers[2].kernel_size == (3, 3, 3)
+                tpad0 = 0 if _skip_tpad0 else layers[2]._padding[4]
+                x = _rms_fn(x, layers[0].gamma, layers[0].scale, apply_silu=True, t_pad=tpad0)
                 x = layers[2](x, pre_tpad=(tpad0 > 0))
-                tpad1 = layers[6]._padding[4]
-                x = fused_ndhwc_rmsnorm(x, layers[3].gamma, layers[3].scale, apply_silu=True, t_pad=tpad1)
+                _skip_tpad1 = layers[6].in_channels >= 512 and (x.shape[3] * x.shape[4]) <= 2048 and layers[6].kernel_size == (3, 3, 3)
+                tpad1 = 0 if _skip_tpad1 else layers[6]._padding[4]
+                x = _rms_fn(x, layers[3].gamma, layers[3].scale, apply_silu=True, t_pad=tpad1)
                 x = layers[5](x)
                 x = layers[6](x, pre_tpad=(tpad1 > 0))
                 return x + h
@@ -402,7 +409,7 @@ class AttentionBlock(nn.Module):
     def forward(self, x):
         identity = x
         b, c, t, h, w = x.size()
-        if x.stride(1) == 1:
+        if _vae_fast_enabled() and x.stride(1) == 1:
             x, b_cur, t_cur = _5d_to_4d_nhwc(x)
             x = self.norm(x)
             q, k, v = self.to_qkv(x).permute(0, 2, 3, 1).reshape(
@@ -460,7 +467,7 @@ class AvgDown3D(nn.Module):
         if pad_t > 0:
             x = F.pad(x, (0, 0, 0, 0, pad_t, 0))
         B, C, T, H, W = x.shape
-        if x.ndim == 5 and x.stride(1) == 1:
+        if _vae_fast_enabled() and x.ndim == 5 and x.stride(1) == 1:
             ft, fs = self.factor_t, self.factor_s
             x = x.permute(0, 2, 3, 4, 1).reshape(
                 B, T // ft, ft, H // fs, fs, W // fs, fs, C
@@ -1489,7 +1496,8 @@ class WanVideoVAE(nn.Module):
             return hidden_state
 
         if (
-            not batch_encode
+            _vae_fast_enabled()
+            and not batch_encode
             and not self.use_parallel
             and isinstance(videos, (list, tuple))
             and len(videos) > 1
