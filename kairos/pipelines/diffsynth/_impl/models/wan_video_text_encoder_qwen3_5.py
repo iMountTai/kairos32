@@ -98,7 +98,7 @@ class Qwen3_5_TextEncoder(nn.Module):
     @staticmethod
     def _output_length(length: int, bsz: int) -> int:
         if length and bsz > 1 and (getattr(torch.version, 'hip', None) is not None):
-            return ((length + 31) // 32) * 32
+            return ((length + 63) // 64) * 64
         return length
 
     def _pack_prompt_embeds(self, seqs, device, dtype):

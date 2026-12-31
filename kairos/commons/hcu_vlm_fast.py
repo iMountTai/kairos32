@@ -453,7 +453,7 @@ def fast_qwen_tensor_encode(wrapper, prompt_list, images_u8: torch.Tensor, devic
     tok_out = wrapper.processor.tokenizer(
         chat_texts,
         padding=True,
-        pad_to_multiple_of=32,
+        pad_to_multiple_of=64,
         truncation=True,
         max_length=wrapper.tokenizer_max_length,
         return_tensors="pt",

@@ -680,6 +680,16 @@ def install():
     global _INSTALLED
     if _INSTALLED or not is_hcu():
         return
+    try:
+        import datetime as _dt
+        import torch.distributed.constants as _dist_const
+        _t1800 = _dt.timedelta(seconds=1800)
+        if getattr(_dist_const, 'default_pg_timeout', _t1800) < _t1800:
+            _dist_const.default_pg_timeout = _t1800
+        if hasattr(_dist_const, 'default_pg_nccl_timeout') and _dist_const.default_pg_nccl_timeout < _t1800:
+            _dist_const.default_pg_nccl_timeout = _t1800
+    except Exception:
+        pass
     _ORIG_C_FLATTEN = torch._C._nn.flatten_dense_tensors
     torch._utils._flatten_dense_tensors = fast_flatten_dense_tensors
     try:
