@@ -255,12 +255,12 @@ def setup_vlm_aiter_boltops(wrapper, device, dtype, num_resident_layers: int = 3
                 shared["meta"][key] = m
         return m
 
-    def _get_ws(q, v, cu64):
-        key = (q.shape[0], q.shape[1], v.shape[1], len(cu64), q.device)
+    def _get_ws_1seq(q1, v1):
+        key = (q1.shape[0], q1.shape[1], v1.shape[1], q1.device)
         if shared["ws_key"] != key or shared["ws"] is None:
             shared["ws"] = ck_gdn_prefill_alloc_workspace(
-                q, v,
-                cu_seqlens=cu64,
+                q1, v1,
+                cu_seqlens=None,
                 use_g=True,
                 use_exp2=False,
                 qk_l2norm=True,
@@ -386,23 +386,47 @@ def setup_vlm_aiter_boltops(wrapper, device, dtype, num_resident_layers: int = 3
                         v = v.reshape(bs * sl, nvh, hvd).contiguous()
                         a_f32 = a.reshape(bs * sl, nvh).float().contiguous()
                         b_f32 = b.reshape(bs * sl, nvh).float().contiguous()
-                        ws = _get_ws(q, v, cu64)
-                        out_ck, _ = ck_gdn_prefill(
-                            q, k, v,
-                            g=a_f32,
-                            beta=b_f32,
-                            workspace=ws,
-                            a_log=a_log,
-                            dt_bias=dt_bias,
-                            cu_seqlens=cu64,
-                            use_g=True,
-                            use_exp2=False,
-                            qk_l2norm=True,
-                            gate_in_kernel=True,
-                            has_dt_bias=True,
-                            beta_sigmoid_in_kernel=True,
-                            output_final_state=True,
-                        )
+                        # Run per-sequence with cu_seqlens=None to avoid aiter's internal cu_seqlens.cpu() D2H stream sync!
+                        ws = _get_ws_1seq(q[:sl], v[:sl])
+                        if bs == 1:
+                            out_ck, _ = ck_gdn_prefill(
+                                q, k, v,
+                                g=a_f32,
+                                beta=b_f32,
+                                workspace=ws,
+                                a_log=a_log,
+                                dt_bias=dt_bias,
+                                cu_seqlens=None,
+                                use_g=True,
+                                use_exp2=False,
+                                qk_l2norm=True,
+                                gate_in_kernel=True,
+                                has_dt_bias=True,
+                                beta_sigmoid_in_kernel=True,
+                                output_final_state=True,
+                            )
+                        else:
+                            out_ck = torch.empty_like(v)
+                            for _bi in range(bs):
+                                _s0 = _bi * sl
+                                _s1 = _s0 + sl
+                                _oi, _ = ck_gdn_prefill(
+                                    q[_s0:_s1], k[_s0:_s1], v[_s0:_s1],
+                                    g=a_f32[_s0:_s1],
+                                    beta=b_f32[_s0:_s1],
+                                    workspace=ws,
+                                    a_log=a_log,
+                                    dt_bias=dt_bias,
+                                    cu_seqlens=None,
+                                    use_g=True,
+                                    use_exp2=False,
+                                    qk_l2norm=True,
+                                    gate_in_kernel=True,
+                                    has_dt_bias=True,
+                                    beta_sigmoid_in_kernel=True,
+                                    output_final_state=True,
+                                )
+                                out_ck[_s0:_s1].copy_(_oi)
                         core = _m.norm(out_ck.reshape(-1, hvd), z.reshape(-1, hvd)).reshape(bs, sl, -1)
                         return _m.out_proj(core)
                     return _fwd

@@ -216,7 +216,11 @@ def main():
         raise ValueError('only AdamW is supported')
     if getattr(torch.version, 'hip', None) is not None and torch.cuda.is_available() and 'fused' not in optim_cfg:
         optim_cfg['fused'] = True
-    optimizer = torch.optim.AdamW(model.trainable_modules(), **optim_cfg)
+    trainable = model.trainable_modules()
+    if getattr(torch.version, 'hip', None) is not None and world_size > 1:
+        from kairos.commons.hcu_fast_ops import stripe_trainable_params_for_zero
+        trainable = stripe_trainable_params_for_zero(trainable, world_size, named_params=model.named_parameters())
+    optimizer = torch.optim.AdamW(trainable, **optim_cfg)
     # A scheduler prepared by accelerate advances num_processes times per optimizer step,
     # so the warm-up length (given in optimizer steps) is scaled the same way.
     warmup = int(dict(tcfg.scheduler).get('warmup_optimizer_steps', 0)) * accelerator.num_processes
@@ -242,7 +246,7 @@ def main():
             zo['contiguous_gradients'] = False
             zo['reduce_scatter'] = True
             zo['allgather_partitions'] = True
-            zo['reduce_bucket_size'] = 300_000_000 if int(zo.get('stage', 1)) == 1 else 100_000_000
+            zo['reduce_bucket_size'] = 250_000_000 if int(zo.get('stage', 1)) == 1 else 100_000_000
             ds_plugin.deepspeed_config['communication_data_type'] = 'bf16'
             zo['allgather_bucket_size'] = 5_000_000_000
     if model.zero3_training:
@@ -327,6 +331,62 @@ def main():
     step_finite = None
     step_t0 = None
     step_data_time = 0.0
+    async_step_log = getattr(torch.version, 'hip', None) is not None and torch.cuda.is_available()
+    _log_slots = (
+        [
+            (
+                torch.empty(2, dtype=torch.float32, pin_memory=True),
+                torch.empty(6, dtype=torch.float32, pin_memory=True),
+                torch.cuda.Event(),
+            )
+            for _ in range(2)
+        ]
+        if async_step_log else None
+    )
+    _log_slot_idx = 0
+    _pending_step_log = None
+
+    def _flush_pending_step_log():
+        nonlocal _pending_step_log
+        if _pending_step_log is None:
+            return
+        slot_i, s_num, s_lr, s_wall, s_data, p_mode, p_meta = _pending_step_log
+        _pending_step_log = None
+        pin_main, pin_pipe, ev_log = _log_slots[slot_i]
+        ev_log.synchronize()
+        from kairos.commons.hcu_fast_ops import cpu_allreduce_sum_scalar
+        local_loss = float(pin_main[0].item())
+        gnorm_val = float(pin_main[1].item())
+        loss_mean_v = cpu_allreduce_sum_scalar(local_loss) / world_size
+        losses.append(loss_mean_v)
+        avg_loss_v = sum(losses) / len(losses)
+        if accelerator.is_main_process:
+            if p_mode == 1:
+                a = pin_pipe.tolist()
+                v_alpha, a_alpha, has_co = p_meta
+                print(
+                    f'loss_total: {a[0]:0.4f} loss_video: {a[1]:0.4f} loss_action: {a[2]:0.4f} '
+                    f'loss_video_alpha: {v_alpha} loss_action_alpha: {a_alpha} '
+                    f'raw_action_loss_per_sample: {a[3]:0.4f} raw_action_weight: {a[4]:0.4f}'
+                    + (f' loss_co_latent: {a[5]:0.4f}' if has_co else '')
+                )
+            elif p_mode == 2:
+                a = pin_pipe.tolist()
+                print(
+                    f'loss_total: {a[0]:0.4f} loss_video: {a[1]:0.4f} mode2_weight: {p_meta[0]:0.2f} '
+                    f'action_loss: disabled (mode2/video-only)'
+                )
+            print(
+                f"[{datetime.now():%Y-%m-%d %H:%M:%S}] step {s_num}/{max_steps} "
+                f"loss {loss_mean_v:.4f} (avg {avg_loss_v:.4f}) gnorm {gnorm_val:.2f} lr {s_lr:.2e} "
+                f"step {s_wall:.2f}s data {s_data:.2f}s",
+                flush=True,
+            )
+            metric_logger.log_scalars(
+                {'train/loss': loss_mean_v, 'train/loss_smooth': float(avg_loss_v),
+                 'train/grad_norm': gnorm_val, 'train/lr': s_lr},
+                step=s_num,
+            )
     for epoch in range(start_epoch, 10 ** 9):
         if model_logger.num_steps >= max_steps:
             break
@@ -344,12 +404,15 @@ def main():
                 loss_det = loss.detach()
                 finite = torch.isfinite(loss_det).all()
                 step_finite = finite if step_finite is None else (step_finite & finite)
-                if not defer_finite_check or accelerator.sync_gradients:
+                if defer_finite_check:
+                    if accelerator.sync_gradients:
+                        from kairos.commons.hcu_fast_ops import set_pending_step_finite
+                        set_pending_step_finite(step_finite)
+                else:
                     valid = step_finite.to(dtype=torch.int32)
                     dist.all_reduce(valid, op=dist.ReduceOp.MIN)
                     if not valid.item():
-                        if zero_stage_val >= 2 or defer_finite_check:
-                            # Partitioned or prior-microbatch gradients may already be tainted.
+                        if zero_stage_val >= 2:
                             raise FloatingPointError('non-finite loss on at least one rank')
                         accelerator.print('non-finite loss on at least one rank; all ranks skip this batch')
                         optimizer.zero_grad(set_to_none=True)
@@ -360,6 +423,8 @@ def main():
                 accelerator.backward(loss)
                 accum_losses.append(loss_det)
                 if accelerator.sync_gradients:
+                    if async_step_log:
+                        _flush_pending_step_log()
                     grad_norm = accelerator.clip_grad_norm_(model.parameters(), max_norm=float('inf'))
                     optimizer.step()
                     optimizer.zero_grad(set_to_none=True)
@@ -386,32 +451,54 @@ def main():
                     if will_save_opt and keep_latest_opt > 0:
                         _prune_old_opt_dirs(work_dir, accelerator, keep_latest_opt)
                     loss_t = torch.stack(accum_losses).float().mean()
-                    dist.all_reduce(loss_t, op=dist.ReduceOp.SUM)
-                    loss_mean = loss_t.item() / world_size
                     accum_losses.clear()
                     step_finite = None
-                    losses.append(loss_mean)
-                    avg_loss = sum(losses) / len(losses)
                     lr = scheduler.get_last_lr()[0]
                     scheduler.step()
-                    if accelerator.is_main_process:
-                        _raw_pipe = getattr(accelerator.unwrap_model(model), 'pipe', None)
-                        if _raw_pipe is not None:
-                            _fn = getattr(_raw_pipe, '_pending_loss_log', None)
-                            if _fn is not None:
-                                _raw_pipe._pending_loss_log = None
-                                _fn()
-                        print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] step {model_logger.num_steps}/{max_steps} "
-                              f"loss {loss_mean:.4f} (avg {avg_loss:.4f}) gnorm {float(grad_norm):.2f} lr {lr:.2e} "
-                              f"step {time.time() - step_t0:.2f}s data {step_data_time:.2f}s", flush=True)
-                        metric_logger.log_scalars({'train/loss': loss_mean, 'train/loss_smooth': float(avg_loss),
-                                                   'train/grad_norm': float(grad_norm), 'train/lr': lr},
-                                                  step=model_logger.num_steps)
+                    if async_step_log:
+                        slot_i = _log_slot_idx & 1
+                        _log_slot_idx += 1
+                        pin_main, pin_pipe, ev_log = _log_slots[slot_i]
+                        gn_t = grad_norm.detach().float() if isinstance(grad_norm, torch.Tensor) else loss_t.new_tensor(float(grad_norm))
+                        pin_main.copy_(torch.stack([loss_t, gn_t]), non_blocking=True)
+                        p_mode, p_meta = 0, None
+                        if accelerator.is_main_process:
+                            _raw_pipe = getattr(accelerator.unwrap_model(model), 'pipe', None)
+                            if _raw_pipe is not None:
+                                _pt = getattr(_raw_pipe, '_pending_loss_tensors', None)
+                                if _pt is not None:
+                                    _raw_pipe._pending_loss_tensors = None
+                                    p_mode, p_vec, p_meta = _pt
+                                    pin_pipe[:p_vec.numel()].copy_(p_vec, non_blocking=True)
+                        ev_log.record(torch.cuda.current_stream())
+                        _pending_step_log = (slot_i, model_logger.num_steps, lr, time.time() - step_t0, step_data_time, p_mode, p_meta)
+                        if will_save_ckpt or model_logger.num_steps >= max_steps:
+                            _flush_pending_step_log()
+                    else:
+                        dist.all_reduce(loss_t, op=dist.ReduceOp.SUM)
+                        loss_mean = loss_t.item() / world_size
+                        losses.append(loss_mean)
+                        avg_loss = sum(losses) / len(losses)
+                        if accelerator.is_main_process:
+                            _raw_pipe = getattr(accelerator.unwrap_model(model), 'pipe', None)
+                            if _raw_pipe is not None:
+                                _fn = getattr(_raw_pipe, '_pending_loss_log', None)
+                                if _fn is not None:
+                                    _raw_pipe._pending_loss_log = None
+                                    _fn()
+                            print(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] step {model_logger.num_steps}/{max_steps} "
+                                  f"loss {loss_mean:.4f} (avg {avg_loss:.4f}) gnorm {float(grad_norm):.2f} lr {lr:.2e} "
+                                  f"step {time.time() - step_t0:.2f}s data {step_data_time:.2f}s", flush=True)
+                            metric_logger.log_scalars({'train/loss': loss_mean, 'train/loss_smooth': float(avg_loss),
+                                                       'train/grad_norm': float(grad_norm), 'train/lr': lr},
+                                                      step=model_logger.num_steps)
                     step_t0 = None
                     step_data_time = 0.0
             if model_logger.num_steps >= max_steps:
                 break
             t_data = time.time()
+    if async_step_log:
+        _flush_pending_step_log()
     from kairos.commons.hcu_fast_ops import wait_pending_allgather
     wait_pending_allgather()
     if os.environ.get('KAIROS_SKIP_END_SAVE', '0') != '1':

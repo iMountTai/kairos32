@@ -5,6 +5,7 @@ import torch
 import torch.nn as nn
 from kairos.commons.hcu_vlm_fast import (
     fast_qwen_tensor_encode,
+    patch_visual_batched_sdpa,
     patch_visual_patch_embed_linear,
     setup_vlm_double_buf_shard,
 )
@@ -56,6 +57,7 @@ class Qwen3_5_TextEncoder(nn.Module):
             if hasattr(self.text_encoder, 'lm_head'):
                 self.text_encoder.lm_head = nn.Identity()
             patch_visual_patch_embed_linear(self.text_encoder)
+            patch_visual_batched_sdpa(self.text_encoder)
         print('Loading text tokenizer (Qwen3_5Tokenizer)')
         self.tokenizer = AutoTokenizer.from_pretrained(pretrain_path)
 
@@ -204,10 +206,11 @@ class Qwen3_5_TextEncoder(nn.Module):
         device = device or torch.device("cuda")
         dtype = dtype or self.text_encoder.dtype
         if not getattr(self, "_fast_sharded", False) and getattr(torch.version, "hip", None) is not None and str(device).startswith("cuda"):
-            _vlm_ng = int(os.environ.get("KAIROS_VLM_SHARD_GROUPS", "4"))
-            setup_vlm_double_buf_shard(self, device, dtype, num_groups=_vlm_ng, keep_visual=True, keep_layers=0)
+            _vlm_ng = int(os.environ.get("KAIROS_VLM_SHARD_GROUPS", "2"))
+            _vlm_kl = int(os.environ.get("KAIROS_VLM_KEEP_LAYERS", "16" if _vlm_ng > 0 else "32"))
+            setup_vlm_double_buf_shard(self, device, dtype, num_groups=_vlm_ng, keep_visual=True, keep_layers=_vlm_kl)
             from kairos.commons.hcu_gfx936_kernels import setup_vlm_aiter_boltops
-            setup_vlm_aiter_boltops(self, device, dtype, num_resident_layers=(32 if _vlm_ng <= 0 else 0))
+            setup_vlm_aiter_boltops(self, device, dtype, num_resident_layers=(32 if _vlm_ng <= 0 else _vlm_kl))
         if not getattr(self, "_fast_sharded", False) and next(self.text_encoder.parameters()).device != device:
             self.text_encoder.to(device=device, dtype=dtype)
 

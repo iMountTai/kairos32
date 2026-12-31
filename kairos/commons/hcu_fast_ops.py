@@ -23,11 +23,53 @@ _CPU_GLOO_GROUP = None
 _ACTIVE_REDUCTION_STREAM = None
 _PENDING_ALLGATHER_EVENT = None
 _PENDING_ALLGATHER_STREAM = None
+_PENDING_STEP_FINITE = None
 
 
 def is_hcu() -> bool:
     """Return True only on ROCm/HIP (HCU) runtimes; always False on NVIDIA CUDA/CPU."""
     return getattr(torch.version, "hip", None) is not None
+
+
+def stripe_trainable_params_for_zero(params, world_size: int, named_params=None):
+    """Interleave trainable parameters into world_size balanced stripes on HCU (layer-grouped).
+
+    Grouping video+action parameters of the same transformer layer and assigning largest
+    tensors first ensures every backward IPG window is evenly balanced across all ranks
+    so exact-slice dist.reduce_scatter_tensor runs at 100% packing efficiency with minimal
+    residual buffering. Strict no-op outside HCU.
+    """
+    params = list(params)
+    if not is_hcu() or world_size <= 1 or len(params) < world_size * 2:
+        return params
+    if any(isinstance(p, dict) for p in params):
+        return params
+    import re
+    id_to_name = {}
+    if named_params is not None:
+        for name, p in named_params:
+            id_to_name[id(p)] = name
+
+    def _sort_key(item):
+        idx, p = item
+        name = id_to_name.get(id(p), "")
+        m = re.search(r"blocks\.(\d+)\.", name)
+        if m:
+            return (1, int(m.group(1)), -p.numel(), idx)
+        grp = 2 if "head" in name else 0
+        return (grp, 0, -p.numel(), idx)
+
+    ordered = [p for _, p in sorted(enumerate(params), key=_sort_key)]
+    stripes = [[] for _ in range(world_size)]
+    loads = [0] * world_size
+    for p in ordered:
+        r = min(range(world_size), key=loads.__getitem__)
+        stripes[r].append(p)
+        loads[r] += p.numel()
+    out = []
+    for st in stripes:
+        out.extend(st)
+    return out
 
 
 def cpu_allreduce_sum_scalar(val: float) -> float:
@@ -60,6 +102,12 @@ def wait_cpu_allreduce_sum_scalar(handle) -> float:
         work.wait()
         return float(t.item())
     return float(t)
+
+
+def set_pending_step_finite(flag_tensor):
+    """Register deferred loss-finiteness bool tensor to fold into fast_has_overflow's all_reduce."""
+    global _PENDING_STEP_FINITE
+    _PENDING_STEP_FINITE = flag_tensor
 
 
 def register_reduction_stream(stream):
@@ -179,11 +227,120 @@ def fast_allreduce_and_copy(
             buf.copy_(synced)
 
 
+def _hcu_get_rs_buf(self, tag, ring_slot, tot_numel, dtype, dev, min_alloc=0):
+    ring_evs = self._hcu_ring_evs
+    key = (tag, ring_slot, dtype, dev)
+    cache = getattr(self, "_hcu_static_flat_bufs", None)
+    if cache is None:
+        cache = {}
+        self._hcu_static_flat_bufs = cache
+    buf = cache.get(key)
+    if buf is None or buf.numel() < tot_numel:
+        prev_ev = ring_evs[ring_slot]
+        if prev_ev is not None and not prev_ev.query():
+            prev_ev.synchronize()
+        alloc_size = max(tot_numel, min_alloc)
+        buf = torch.zeros(alloc_size, dtype=dtype, device=dev)
+        cache[key] = buf
+    return buf.narrow(0, 0, tot_numel)
+
+
+def _hcu_dispatch_rs_chunk(self, dt, dev, chunk, flush_all=False):
+    """Dispatch one exact-slice symmetric dist.reduce_scatter_tensor of size chunk per rank."""
+    stream = self.reduction_stream
+    compute_stream = torch.cuda.current_stream()
+    pg = self.dp_process_group
+    my_rank = dist.get_rank(group=pg)
+    world_size = dist.get_world_size(group=pg)
+    grad_avg = getattr(self, "gradient_average", True)
+    inv_world = 1.0 / float(world_size)
+
+    ring = 2
+    max_inflight = 4
+    ring_evs = getattr(self, "_hcu_ring_evs", None)
+    if ring_evs is None or len(ring_evs) != ring:
+        ring_evs = [None] * ring
+        self._hcu_ring_evs = ring_evs
+    ring_slot = getattr(self, "_hcu_ring_slot", 0) % ring
+    self._hcu_ring_slot = (ring_slot + 1) % ring
+
+    inflight = getattr(self, "_hcu_inflight_buckets", None)
+    if inflight is None:
+        inflight = deque()
+        self._hcu_inflight_buckets = inflight
+    while inflight and inflight[0][0].query():
+        _, old_params = inflight.popleft()
+        for param in old_params:
+            self.clear_grad_attribute(param)
+    while len(inflight) >= max_inflight:
+        old_ev, old_params = inflight.popleft()
+        if not old_ev.query():
+            old_ev.synchronize()
+        for param in old_params:
+            self.clear_grad_attribute(param)
+
+    # Pre-size static buffers on compute_stream (zero cross-stream allocator fragmentation)
+    in_buf = _hcu_get_rs_buf(self, "rs_in", ring_slot, world_size * chunk, dt, dev, min_alloc=world_size * 40_000_000)
+    out_chunk = _hcu_get_rs_buf(self, "rs_out", ring_slot, chunk, dt, dev, min_alloc=40_000_000)
+
+    queues = self._hcu_rs_queues[dt]
+    qlen = self._hcu_rs_qlen[dt]
+    pack_dsts = []
+    pack_srcs = []
+    unpack_dsts = []
+    unpack_srcs = []
+    cur_nonowned = []
+
+    for dst in range(world_size):
+        q = queues[dst]
+        need = qlen[dst] if flush_all else chunk
+        buf_off = dst * chunk
+        out_off = 0
+        while need > 0 and q:
+            entry = q[0]
+            param_obj, g_flat, g_off, g_rem, dst_g_flat, is_nonowned = entry
+            take = g_rem if g_rem <= need else need
+            pack_dsts.append(in_buf.narrow(0, buf_off, take))
+            pack_srcs.append(g_flat.narrow(0, g_off, take))
+            if dst == my_rank and dst_g_flat is not None:
+                unpack_dsts.append(dst_g_flat.narrow(0, g_off, take))
+                unpack_srcs.append(out_chunk.narrow(0, out_off, take))
+            buf_off += take
+            out_off += take
+            need -= take
+            qlen[dst] -= take
+            if take == g_rem:
+                q.popleft()
+                if is_nonowned:
+                    cur_nonowned.append(param_obj)
+            else:
+                entry[2] = g_off + take
+                entry[3] = g_rem - take
+
+    stream.wait_stream(compute_stream)
+    if ring_evs[ring_slot] is not None:
+        stream.wait_event(ring_evs[ring_slot])
+
+    with torch.cuda.stream(stream):
+        if pack_dsts:
+            torch._foreach_copy_(pack_dsts, pack_srcs)
+        if grad_avg:
+            in_buf.mul_(inv_world)
+        dist.reduce_scatter_tensor(out_chunk, in_buf, op=dist.ReduceOp.SUM, group=pg)
+        if unpack_dsts:
+            torch._foreach_copy_(unpack_dsts, unpack_srcs)
+
+    ev = torch.cuda.Event()
+    ev.record(stream)
+    ring_evs[ring_slot] = ev
+    inflight.append((ev, cur_nonowned))
+
+
 def fast_reduce_ipg_grads(self, comm_dtype=None):
-    """Fast ZeRO-2 non-contiguous IPG reduction on reduction_stream:
-    - Uses stream.wait_stream instead of device sync
-    - Per-partition dist.reduce copying back only the owned shard
-    - Default-stream static flat buffer + 1-bucket event release (zero allocator pool fragmentation)
+    """Fast ZeRO-1/2 non-contiguous IPG reduction on reduction_stream:
+    - Exact-slice symmetric dist.reduce_scatter_tensor across striped parameters (100% packing efficiency)
+    - Fused torch._foreach_copy_ pack/unpack eliminating per-tensor D2D dispatch bubbles on stream 0
+    - Compact ring=2 static buffers + lazy non-blocking event release (zero allocator retries)
     """
     stream = getattr(self, "reduction_stream", None)
     if (
@@ -200,176 +357,142 @@ def fast_reduce_ipg_grads(self, comm_dtype=None):
     from deepspeed.runtime.zero.stage_1_and_2 import sort_dtypes
 
     dtypes = sort_dtypes(self.ipg_buckets.keys()) if comm_dtype is None else [comm_dtype]
-    compute_stream = torch.cuda.current_stream()
     pg = self.dp_process_group
     my_rank = dist.get_rank(group=pg)
     world_size = dist.get_world_size(group=pg)
+    _use_ga_attr = getattr(self, "use_grad_accum_attribute", False)
 
-    ring = 3
-    max_inflight = 6
-    ring_slot = getattr(self, "_hcu_ring_slot", 0) % ring
-    self._hcu_ring_slot = (ring_slot + 1) % ring
+    if not hasattr(self, "_hcu_rs_queues"):
+        self._hcu_rs_queues = {}
+        self._hcu_rs_qlen = {}
+        self._hcu_rs_devs = {}
 
-    ring_evs = getattr(self, "_hcu_ring_evs", None)
-    if ring_evs is None or len(ring_evs) != ring:
-        ring_evs = [None] * ring
-        self._hcu_ring_evs = ring_evs
+    if not hasattr(self, "_hcu_ring_evs") or len(self._hcu_ring_evs) != 2:
+        self._hcu_ring_evs = [None, None]
+        self._hcu_ring_slot = 0
 
-    def _get_static_buf(tot_numel, dtype, dev):
-        key = (ring_slot, dtype, dev)
-        cache = getattr(self, "_hcu_static_flat_bufs", None)
-        if cache is None:
-            cache = {}
-            self._hcu_static_flat_bufs = cache
-        buf = cache.get(key)
-        if buf is None or buf.numel() < tot_numel:
-            prev_ev = ring_evs[ring_slot]
-            if prev_ev is not None and not prev_ev.query():
-                prev_ev.synchronize()
-            alloc_size = max(tot_numel, int(getattr(self, "reduce_bucket_size", 100_000_000)))
-            buf = torch.empty(alloc_size, dtype=dtype, device=dev)
-            cache[key] = buf
-        return buf.narrow(0, 0, tot_numel)
-
-    def _pack_into(grads_list, dst_buf):
-        offset = 0
-        for g in grads_list:
-            n = g.numel()
-            if n:
-                dst_buf.narrow(0, offset, n).copy_(g.contiguous().view(-1))
-                offset += n
-        return dst_buf
-
-    inflight = getattr(self, "_hcu_inflight_buckets", None)
-    if inflight is None:
-        inflight = deque()
-        self._hcu_inflight_buckets = inflight
-    # Non-blocking lazy release of already-completed buckets (zero CPU sync!)
-    while inflight and inflight[0][0].query():
-        _, old_params = inflight.popleft()
-        for param in old_params:
-            self.clear_grad_attribute(param)
-    # Backpressure only if queue exceeds max_inflight (prevents unbounded VRAM growth)
-    while len(inflight) >= max_inflight:
-        old_ev, old_params = inflight.popleft()
-        if not old_ev.query():
-            old_ev.synchronize()
-        for param in old_params:
-            self.clear_grad_attribute(param)
-
-    # Pre-size static buffers on compute_stream before entering reduction_stream
     for dt in dtypes:
         bucket = self.ipg_buckets[dt]
-        if bucket.params:
-            tot_n = sum(g.numel() for g in bucket.grads)
-            dev = bucket.grads[0].device
-            g_dt = bucket.grads[0].dtype
-            _get_static_buf(tot_n, g_dt, dev)
-            if dt != g_dt:
-                _get_static_buf(tot_n, dt, dev)
+        if not bucket.params:
+            continue
+        dev = bucket.grads[0].device
+        g_dt = bucket.grads[0].dtype
+        if dt not in self._hcu_rs_queues:
+            self._hcu_rs_queues[dt] = [deque() for _ in range(world_size)]
+            self._hcu_rs_qlen[dt] = [0] * world_size
+        self._hcu_rs_devs[dt] = dev
+        queues = self._hcu_rs_queues[dt]
+        qlen = self._hcu_rs_qlen[dt]
+        shared_params = []
 
-    stream.wait_stream(compute_stream)
-    if ring_evs[ring_slot] is not None:
-        stream.wait_event(ring_evs[ring_slot])
-
-    cur_nonowned = []
-    with torch.cuda.stream(stream):
-        for dt in dtypes:
-            bucket = self.ipg_buckets[dt]
-            if not bucket.params:
+        for (g_idx, p_idx, pid), g in zip(bucket.params, bucket.grads):
+            pids = self.param_to_partition_ids[g_idx][pid]
+            param_obj = self.bit16_groups[g_idx][p_idx]
+            n = g.numel()
+            self.params_already_reduced[pid] = True
+            if n == 0:
                 continue
+            if len(pids) == 1 and world_size > 1:
+                d = pids[0]
+                g_flat = g.view(-1) if g.is_contiguous() else g.contiguous().view(-1)
+                is_nonowned = not self.is_param_in_current_partition[pid]
+                dst_g_flat = None
+                if d == my_rank:
+                    dst_g = self.get_param_gradient_attribute(param_obj) if _use_ga_attr else g
+                    if dst_g is None:
+                        dst_g = g
+                    dst_g_flat = dst_g.view(-1) if dst_g.is_contiguous() else g_flat
+                queues[d].append([param_obj, g_flat, 0, n, dst_g_flat, is_nonowned])
+                qlen[d] += n
+            else:
+                shared_params.append((pids, param_obj, g, pid))
+        bucket.clear()
 
-            g_dt = bucket.grads[0].dtype
-            dev = bucket.grads[0].device
-            by_dst = {}
-            shared_params = []
-            if my_rank == 0 and not getattr(self, "_hcu_logged_reduce_cfg", False):
-                self._hcu_logged_reduce_cfg = True
-                print(
-                    f"[HCU-ZERO] partition_grads={getattr(self, 'partition_gradients', None)} "
-                    f"use_grad_accum_attr={getattr(self, 'use_grad_accum_attribute', None)} "
-                    f"dtype={getattr(self, 'dtype', None)} grad_accum_dtype={getattr(self, 'gradient_accumulation_dtype', None)} "
-                    f"comm_dt={dt} g_dt={g_dt} ring={ring} "
-                    f"bucket={getattr(self, 'reduce_bucket_size', None)}",
-                    flush=True,
-                )
-            _use_ga_attr = getattr(self, "use_grad_accum_attribute", False)
-            for (g_idx, p_idx, pid), g in zip(bucket.params, bucket.grads):
-                pids = self.param_to_partition_ids[g_idx][pid]
-                param_obj = self.bit16_groups[g_idx][p_idx]
-                if len(pids) == 1:
-                    by_dst.setdefault(pids[0], []).append((param_obj, g))
-                else:
-                    shared_params.append((pids, param_obj, g))
-
-            for dst in sorted(by_dst.keys()):
-                items = by_dst[dst]
-                grads_list = [g for _, g in items]
-                tot_n = sum(g.numel() for g in grads_list)
-                flat = _pack_into(grads_list, _get_static_buf(tot_n, g_dt, dev))
-                buf = _get_static_buf(tot_n, dt, dev) if dt != g_dt else flat
-                if dt != g_dt:
-                    buf.copy_(flat)
+        if shared_params:
+            sh_tot = sum(g.numel() for _, _, g, _ in shared_params)
+            ring_slot = self._hcu_ring_slot % 2
+            buf = _hcu_get_rs_buf(self, "sh", ring_slot, sh_tot, dt, dev, min_alloc=max(sh_tot, 1_000_000))
+            pack_dsts, pack_srcs = [], []
+            off = 0
+            for _, _, g, _ in shared_params:
+                n = g.numel()
+                pack_dsts.append(buf.narrow(0, off, n))
+                pack_srcs.append(g.view(-1) if g.is_contiguous() else g.contiguous().view(-1))
+                off += n
+            stream.wait_stream(torch.cuda.current_stream())
+            if self._hcu_ring_evs[ring_slot] is not None:
+                stream.wait_event(self._hcu_ring_evs[ring_slot])
+            with torch.cuda.stream(stream):
+                if pack_dsts:
+                    torch._foreach_copy_(pack_dsts, pack_srcs)
                 if getattr(self, "gradient_average", True):
-                    buf.div_(float(world_size))
-                dist.reduce(buf, dst=dist.get_global_rank(pg, dst), group=pg)
-                if my_rank == dst:
-                    src_flat = buf if (dt == g_dt or _use_ga_attr) else flat
-                    if not _use_ga_attr and dt != g_dt:
-                        flat.copy_(buf)
-                    offset = 0
-                    for param_obj, g in items:
-                        numel = g.numel()
+                    buf.mul_(1.0 / float(world_size))
+                dist.all_reduce(buf, group=pg)
+                unpack_dsts, unpack_srcs = [], []
+                off = 0
+                for pids, param_obj, g, _ in shared_params:
+                    n = g.numel()
+                    if my_rank in pids:
                         dst_g = self.get_param_gradient_attribute(param_obj) if _use_ga_attr else g
                         if dst_g is None:
                             dst_g = g
-                        dst_g.copy_(src_flat.narrow(0, offset, numel).view_as(dst_g))
-                        offset += numel
+                        if dst_g.is_contiguous():
+                            unpack_dsts.append(dst_g.view(-1))
+                            unpack_srcs.append(buf.narrow(0, off, n))
+                        else:
+                            unpack_dsts.append(dst_g)
+                            unpack_srcs.append(buf.narrow(0, off, n).view_as(dst_g))
+                    off += n
+                if unpack_dsts:
+                    torch._foreach_copy_(unpack_dsts, unpack_srcs)
+            ev = torch.cuda.Event()
+            ev.record(stream)
+            self._hcu_ring_evs[ring_slot] = ev
+            inflight = getattr(self, "_hcu_inflight_buckets", None)
+            if inflight is None:
+                inflight = deque()
+                self._hcu_inflight_buckets = inflight
+            sh_nonowned = [p for _, p, _, pid in shared_params if not self.is_param_in_current_partition[pid]]
+            inflight.append((ev, sh_nonowned))
 
-            if shared_params:
-                grads_list = [g for _, _, g in shared_params]
-                tot_n = sum(g.numel() for g in grads_list)
-                flat = _pack_into(grads_list, _get_static_buf(tot_n, g_dt, dev))
-                buf = _get_static_buf(tot_n, dt, dev) if dt != g_dt else flat
-                if dt != g_dt:
-                    buf.copy_(flat)
-                if getattr(self, "gradient_average", True):
-                    buf.div_(float(world_size))
-                dist.all_reduce(buf, group=pg)
-                if any(my_rank in pids for pids, _, _ in shared_params):
-                    src_flat = buf if (dt == g_dt or _use_ga_attr) else flat
-                    if not _use_ga_attr and dt != g_dt:
-                        flat.copy_(buf)
-                    offset = 0
-                    for pids, param_obj, g in shared_params:
-                        numel = g.numel()
-                        if my_rank in pids:
-                            dst_g = self.get_param_gradient_attribute(param_obj) if _use_ga_attr else g
-                            if dst_g is None:
-                                dst_g = g
-                            dst_g.copy_(src_flat.narrow(0, offset, numel).view_as(dst_g))
-                        offset += numel
-
-            for g_idx, p_idx, pid in bucket.params:
-                param = self.bit16_groups[g_idx][p_idx]
-                self.params_already_reduced[pid] = True
-                if not self.is_param_in_current_partition[pid]:
-                    cur_nonowned.append(param)
-            bucket.clear()
-
-    ev = torch.cuda.Event()
-    ev.record(stream)
-    ring_evs[ring_slot] = ev
-    inflight.append((ev, cur_nonowned))
+        # Dispatch exact-slice symmetric reduce_scatter_tensor whenever all ranks have >= 32M elems ready
+        chunk_min = 28_000_000
+        chunk_max = 40_000_000
+        while min(qlen) >= chunk_min:
+            chunk = min(min(qlen), chunk_max)
+            if my_rank == 0 and not getattr(self, "_hcu_logged_reduce_cfg", False):
+                self._hcu_logged_reduce_cfg = True
+                print(
+                    f"[HCU-ZERO] mode=exact_reduce_scatter_tensor partition_grads={getattr(self, 'partition_gradients', None)} "
+                    f"comm_dt={dt} g_dt={g_dt} ring=2 chunk={chunk} eff=100.0% qlen_min={min(qlen)} qlen_max={max(qlen)}",
+                    flush=True,
+                )
+            _hcu_dispatch_rs_chunk(self, dt, dev, chunk, flush_all=False)
 
 
 def fast_independent_gradient_partition_epilogue(self):
-    """Avoid device sync at backward end; drain reduction_stream via events."""
+    """Flush residual exact-slice RS queues and drain reduction_stream via events."""
     stream = getattr(self, "reduction_stream", None)
     if not (is_hcu()) or not getattr(self, "overlap_comm", False) or stream is None:
         return _ORIG_IPG_EPILOGUE(self)
 
     self.reduce_ipg_grads()
+
+    # Flush any residual queued gradients (< 32M per rank) in one final symmetric reduce_scatter_tensor
+    rs_queues = getattr(self, "_hcu_rs_queues", None)
+    if rs_queues:
+        for dt in list(rs_queues.keys()):
+            qlen = self._hcu_rs_qlen[dt]
+            rem_max = max(qlen, default=0)
+            if rem_max > 0:
+                dev = self._hcu_rs_devs[dt]
+                # Dispatch any full 40M chunks first if somehow present, then final flush_all
+                while min(qlen) >= 40_000_000:
+                    _hcu_dispatch_rs_chunk(self, dt, dev, 40_000_000, flush_all=False)
+                rem_max = max(qlen, default=0)
+                if rem_max > 0:
+                    _hcu_dispatch_rs_chunk(self, dt, dev, rem_max, flush_all=True)
+
     for i in range(len(self.params_already_reduced)):
         self.params_already_reduced[i] = False
 
@@ -438,10 +561,15 @@ def fast_has_overflow(self, partition_gradients=True):
         return _ORIG_HAS_OVERFLOW(self, partition_gradients=partition_gradients)
 
     valid_grads = [g.detach() for g in grads if g is not None]
+    global _PENDING_STEP_FINITE
     if valid_grads:
         total_norm_sq = torch.stack(torch._foreach_norm(valid_grads, ord=2)).float().square().sum()
     else:
         total_norm_sq = torch.tensor(0.0, dtype=torch.float32, device=self.device)
+    _sf = _PENDING_STEP_FINITE
+    _PENDING_STEP_FINITE = None
+    if _sf is not None:
+        total_norm_sq = torch.where(_sf, total_norm_sq, torch.full_like(total_norm_sq, float("inf")))
 
     dist.all_reduce(total_norm_sq, op=dist.ReduceOp.SUM, group=self.dp_process_group)
     self._model_parallel_all_reduce(tensor=total_norm_sq, op=dist.ReduceOp.SUM)

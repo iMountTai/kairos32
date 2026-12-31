@@ -234,27 +234,43 @@ class GpuShardedEMA:
                 torch._foreach_add_(self.targets, values, alpha=1.0 - self.decay)
                 self.updates += 1
                 return
-            # Chunked FP32 update on HCU: avoids materializing a 2.65 GiB temporary list all at once
-            # (prevents HIPCachingAllocator OOM retries when VRAM headroom is tight).
+            # Zero-allocation chunked FP32 update on HCU using a single pre-allocated 64 MiB scratch buffer:
+            # avoids per-call cross-stream HIPCachingAllocator allocations when overlapped on reduction_stream.
             decay = self.decay
             one_minus = 1.0 - decay
-            chunk_t, chunk_v = [], []
-            chunk_numel = 0
-            limit = 16_000_000  # ~64 MiB temporary FP32 budget
-            for tgt, (p, a, b) in zip(self.targets, self.sources):
-                n = b - a
-                if chunk_t and chunk_numel + n > limit:
-                    torch._foreach_mul_(chunk_t, decay)
-                    torch._foreach_add_(chunk_t, chunk_v, alpha=one_minus)
-                    chunk_t.clear()
-                    chunk_v.clear()
-                    chunk_numel = 0
-                chunk_t.append(tgt)
-                chunk_v.append(p.detach().view(-1)[a:b].float())
-                chunk_numel += n
-            if chunk_t:
-                torch._foreach_mul_(chunk_t, decay)
-                torch._foreach_add_(chunk_t, chunk_v, alpha=one_minus)
+            max_slice = max((b - a for _, a, b in self.sources), default=0)
+            buf_sz = max(16_000_000, max_slice)
+            scratch = getattr(self, '_hcu_ema_scratch', None)
+            if scratch is None or scratch.numel() < buf_sz:
+                scratch = torch.empty(buf_sz, device=self.device, dtype=torch.float32)
+                self._hcu_ema_scratch = scratch
+            idx = 0
+            nt = len(self.targets)
+            while idx < nt:
+                cur_base = self.targets[idx].storage_offset()
+                batch_len = 0
+                end_idx = idx
+                while end_idx < nt:
+                    t_e = self.targets[end_idx]
+                    n_e = t_e.numel()
+                    if end_idx > idx and (t_e.storage_offset() != cur_base + batch_len or batch_len + n_e > buf_sz):
+                        break
+                    batch_len += n_e
+                    end_idx += 1
+                dst_views = []
+                src_views = []
+                off = 0
+                for j in range(idx, end_idx):
+                    p, a, b = self.sources[j]
+                    nj = b - a
+                    dst_views.append(scratch.narrow(0, off, nj))
+                    src_views.append(p.detach().view(-1)[a:b])
+                    off += nj
+                if dst_views:
+                    torch._foreach_copy_(dst_views, src_views)
+                    sh_slice = self.shadow.narrow(0, cur_base, batch_len)
+                    sh_slice.mul_(decay).add_(scratch.narrow(0, 0, batch_len), alpha=one_minus)
+                idx = end_idx
         self.updates += 1
 
     def save(self, target, metadata=None):

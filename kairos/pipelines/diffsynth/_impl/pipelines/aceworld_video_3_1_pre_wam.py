@@ -571,7 +571,7 @@ class WanVideoPipelineACE(BasePipeline):
             WanVideoUnit_TeaCache(),
             WanVideoUnit_CfgMerger(),
         ]
-        if int(os.environ.get('KAIROS_VLM_SHARD_GROUPS', '4' if getattr(torch.version, 'hip', None) is not None else '0')) > 0:
+        if int(os.environ.get('KAIROS_VLM_SHARD_GROUPS', '2' if getattr(torch.version, 'hip', None) is not None else '0')) > 0:
             _iv = next(i for i, u in enumerate(self.units) if isinstance(u, WanVideoUnit_InputVideoEmbedder))
             _ip = next(i for i, u in enumerate(self.units) if isinstance(u, WanVideoUnit_PromptEmbedder))
             self.units.insert(_ip, self.units.pop(_iv))
@@ -1127,18 +1127,27 @@ class WanVideoPipelineACE(BasePipeline):
                     mask.float().mean() if mask is not None
                     else torch.tensor(0.0 if self._simple_wam_pure_step is None else 1.0))
             if dist.get_rank() == 0:
-                _args = (
-                    loss_total.detach(), loss_video.detach(), loss_action.detach(),
-                    self.loss_video_alpha, self.loss_action_alpha,
-                    action_loss_per_sample.mean().detach(), action_weight.mean().detach(),
-                    loss_co_log.detach() if loss_co is not None else None,
-                )
-                self._emit_or_defer_log(lambda a=_args: print(
-                    f'loss_total: {a[0]:0.4f} loss_video: {a[1]:0.4f} loss_action: {a[2]:0.4f} '
-                    f'loss_video_alpha: {a[3]} loss_action_alpha: {a[4]} '
-                    f'raw_action_loss_per_sample: {a[5]:0.4f} raw_action_weight: {a[6]:0.4f}'
-                    + (f' loss_co_latent: {a[7]:0.4f}' if a[7] is not None else '')
-                ))
+                if getattr(self, '_defer_loss_print', False):
+                    _co_t = loss_co_log.detach().float() if loss_co is not None else loss_total.new_zeros((), dtype=torch.float32)
+                    self._pending_loss_tensors = (
+                        1,
+                        torch.stack([
+                            loss_total.detach().float(),
+                            loss_video.detach().float(),
+                            loss_action.detach().float(),
+                            action_loss_per_sample.mean().detach().float(),
+                            action_weight.mean().detach().float(),
+                            _co_t,
+                        ]),
+                        (self.loss_video_alpha, self.loss_action_alpha, loss_co is not None),
+                    )
+                else:
+                    print(
+                        f'loss_total: {loss_total:0.4f} loss_video: {loss_video:0.4f} loss_action: {loss_action:0.4f} '
+                        f'loss_video_alpha: {self.loss_video_alpha} loss_action_alpha: {self.loss_action_alpha} '
+                        f'raw_action_loss_per_sample: {action_loss_per_sample.mean():0.4f} raw_action_weight: {action_weight.mean():0.4f}'
+                        + (f' loss_co_latent: {loss_co_log:0.4f}' if loss_co is not None else '')
+                    )
         else:
             mode2_weight = float(
                 inputs.get(
@@ -1155,10 +1164,14 @@ class WanVideoPipelineACE(BasePipeline):
                 'loss_total': loss_total.detach(),
             }
             if dist.get_rank() == 0:
-                _args2 = (loss_total.detach(), loss_video.detach(), mode2_weight)
-                self._emit_or_defer_log(lambda a=_args2: print(
-                    f'loss_total: {a[0]:0.4f} loss_video: {a[1]:0.4f} mode2_weight: {a[2]:0.2f} action_loss: disabled (mode2/video-only)'
-                ))
+                if getattr(self, '_defer_loss_print', False):
+                    self._pending_loss_tensors = (
+                        2,
+                        torch.stack([loss_total.detach().float(), loss_video.detach().float()]),
+                        (mode2_weight,),
+                    )
+                else:
+                    print(f'loss_total: {loss_total:0.4f} loss_video: {loss_video:0.4f} mode2_weight: {mode2_weight:0.2f} action_loss: disabled (mode2/video-only)')
 
         if self.vae2 is not None:
             loss_total = loss_total + vae_matched_loss
