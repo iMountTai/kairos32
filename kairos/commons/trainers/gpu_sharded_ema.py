@@ -25,6 +25,8 @@ import math
 import os
 import shutil
 import struct
+import threading
+import queue
 import uuid
 from pathlib import Path
 
@@ -142,8 +144,43 @@ class GpuShardedEMA:
                 raise ValueError(f'EMA keys/shapes differ from the model: {missing[:5]}')
             lo, hi, self.parts = _portions(self.schema, self.rank, self.count)
             self._cpu_offload = (getattr(torch.version, 'hip', None) is not None and self.count > 1 and os.environ.get('KAIROS_EMA_CPU_OFFLOAD', '0') == '1')
+            self._bg_queue = None
+            self._bg_thread = None
+            self._bg_err = None
+            self._ema_d2h_stream = None
+            self._ema_d2h_ev = None
+            self._cpu_stage_bf16 = None
             if self._cpu_offload:
-                self.shadow = torch.empty(hi - lo, device='cpu', dtype=torch.float32, pin_memory=True)
+                self.shadow = torch.empty(hi - lo, device='cpu', dtype=torch.float32)
+                self._cpu_stage_bf16 = torch.empty(hi - lo, device='cpu', dtype=torch.bfloat16, pin_memory=True)
+                self._ema_d2h_stream = torch.cuda.Stream(device=self.device)
+                self._bg_queue = queue.Queue(maxsize=1)
+                def _ema_bg_worker():
+                    import time as _time
+                    torch.cuda.set_device(self.device)
+                    while True:
+                        item = self._bg_queue.get()
+                        if item is None:
+                            self._bg_queue.task_done()
+                            break
+                        ev_d2h, dec = item
+                        try:
+                            while not ev_d2h.query():
+                                _time.sleep(0.002)
+                            one_m = 1.0 - dec
+                            n_tot = self.shadow.numel()
+                            chunk = 16_000_000
+                            for off in range(0, n_tot, chunk):
+                                end = min(n_tot, off + chunk)
+                                sh = self.shadow.narrow(0, off, end - off)
+                                st = self._cpu_stage_bf16.narrow(0, off, end - off)
+                                sh.mul_(dec).add_(st.float(), alpha=one_m)
+                        except Exception as exc:
+                            self._bg_err = exc
+                        finally:
+                            self._bg_queue.task_done()
+                self._bg_thread = threading.Thread(target=_ema_bg_worker, daemon=True)
+                self._bg_thread.start()
             else:
                 self.shadow = torch.empty(hi - lo, device=self.device, dtype=torch.float32)
             if path:
@@ -186,45 +223,27 @@ class GpuShardedEMA:
     def update(self):
         """One EMA step on the local shard (no communication). Call on every rank after the optimizer step."""
         if getattr(self, '_cpu_offload', False):
+            self.wait_bg()
             if self.targets:
-                decay = self.decay
-                one_minus = 1.0 - decay
-                # Stream contiguous 64 MiB chunks through a single transient GPU buffer (overlapped on reduction_stream with VAE!)
-                chunk_elems = 16_000_000  # 64 MiB FP32
-                max_slice = max((b - a for _, a, b in self.sources), default=0)
-                buf_sz = max(chunk_elems, max_slice)
-                buf_sh = torch.empty(buf_sz, device=self.device, dtype=torch.float32)
-                buf_pm = torch.empty(buf_sz, device=self.device, dtype=torch.float32)
-                # Group consecutive targets into contiguous spans of self.shadow up to chunk_elems
-                idx = 0
-                nt = len(self.targets)
-                while idx < nt:
-                    # Collect a contiguous span of targets whose total numel <= buf_sz
-                    batch_len = 0
-                    end_idx = idx
-                    # Check contiguity in self.shadow
-                    cur_base = self.targets[idx].storage_offset()
-                    while end_idx < nt:
-                        t_e = self.targets[end_idx]
-                        n_e = t_e.numel()
-                        if end_idx > idx and (t_e.storage_offset() != cur_base + batch_len or batch_len + n_e > buf_sz):
-                            break
-                        batch_len += n_e
-                        end_idx += 1
-                    sh_cpu = self.shadow.narrow(0, cur_base, batch_len)
-                    sh_gpu = buf_sh.narrow(0, 0, batch_len)
-                    pm_gpu = buf_pm.narrow(0, 0, batch_len)
-                    sh_gpu.copy_(sh_cpu, non_blocking=True)
-                    off = 0
-                    for j in range(idx, end_idx):
-                        p, a, b = self.sources[j]
-                        nj = b - a
-                        pm_gpu.narrow(0, off, nj).copy_(p.detach().view(-1)[a:b])
-                        off += nj
-                    sh_gpu.mul_(decay).add_(pm_gpu, alpha=one_minus)
-                    sh_cpu.copy_(sh_gpu, non_blocking=True)
-                    idx = end_idx
-                del buf_sh, buf_pm
+                from kairos.commons.hcu_fast_ops import get_pending_allgather_event, set_pending_ema_d2h_event
+                ema_s = self._ema_d2h_stream
+                ag_ev = get_pending_allgather_event()
+                if ag_ev is not None:
+                    ema_s.wait_event(ag_ev)
+                else:
+                    ema_s.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(ema_s):
+                    for t_e, (p, a, b) in zip(self.targets, self.sources):
+                        off = t_e.storage_offset()
+                        n_e = b - a
+                        self._cpu_stage_bf16.narrow(0, off, n_e).copy_(
+                            p.detach().view(-1)[a:b], non_blocking=True
+                        )
+                    ev_d2h = torch.cuda.Event()
+                    ev_d2h.record(ema_s)
+                self._ema_d2h_ev = ev_d2h
+                set_pending_ema_d2h_event(ev_d2h)
+                self._bg_queue.put((ev_d2h, self.decay))
             self.updates += 1
             return
         if self.targets:
@@ -273,8 +292,17 @@ class GpuShardedEMA:
                 idx = end_idx
         self.updates += 1
 
+    def wait_bg(self):
+        if getattr(self, "_bg_queue", None) is not None:
+            self._bg_queue.join()
+            if self._bg_err is not None:
+                err = self._bg_err
+                self._bg_err = None
+                raise RuntimeError(f"Async CPU EMA thread failed: {err!r}") from err
+
     def save(self, target, metadata=None):
         """Write the full EMA as one FP32 safetensors file at ``target``. Collective; returns the path on rank 0."""
+        self.wait_bg()
         target = Path(target)
         token = [uuid.uuid4().hex if self.rank == 0 else None]
         if dist.is_initialized():

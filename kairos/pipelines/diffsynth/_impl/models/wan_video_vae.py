@@ -70,11 +70,11 @@ class CausalConv3d(nn.Conv3d):
                          self.padding[1], 2 * self.padding[0], 0)
         self.padding = (0, 0, 0)
 
-    def forward(self, x, cache_x=None, pre_tpad=False):
+    def forward(self, x, cache_x=None, pre_tpad=False, skip_bias=False):
         if _vae_fast_enabled() and x.is_cuda:
             if cache_x is None:
                 from kairos.commons.hcu_gfx936_kernels import causal_conv3d_gfx936_forward
-                _fast_out = causal_conv3d_gfx936_forward(self, x, pre_tpad=pre_tpad)
+                _fast_out = causal_conv3d_gfx936_forward(self, x, pre_tpad=pre_tpad, skip_bias=skip_bias)
                 if _fast_out is not None:
                     return _fast_out
             pW_l, pW_r, pH_l, pH_r, pT_l, pT_r = self._padding
@@ -86,11 +86,12 @@ class CausalConv3d(nn.Conv3d):
                 pT_l = 0
             if pT_l > 0 or pT_r > 0:
                 x = F.pad(x, (0, 0, 0, 0, pT_l, pT_r))
+            _bias = None if skip_bias else self.bias
             if pH_l == pH_r and pW_l == pW_r:
-                return F.conv3d(x, self.weight, self.bias, self.stride, (0, pH_l, pW_l), self.dilation, self.groups)
+                return F.conv3d(x, self.weight, _bias, self.stride, (0, pH_l, pW_l), self.dilation, self.groups)
             if pH_l or pH_r or pW_l or pW_r:
                 x = F.pad(x, (pW_l, pW_r, pH_l, pH_r, 0, 0))
-            return F.conv3d(x, self.weight, self.bias, self.stride, (0, 0, 0), self.dilation, self.groups)
+            return F.conv3d(x, self.weight, _bias, self.stride, (0, 0, 0), self.dilation, self.groups)
         padding = list(self._padding)
         if cache_x is not None and self._padding[4] > 0:
             cache_x = cache_x.to(x.device)
@@ -359,17 +360,22 @@ class ResidualBlock(nn.Module):
                 and isinstance(layers[4], nn.SiLU)
                 and isinstance(layers[6], CausalConv3d)
             ):
-                from kairos.commons.hcu_gfx936_kernels import fused_ndhwc_rmsnorm_v2 as _rms_fn
+                from kairos.commons.hcu_gfx936_kernels import (
+                    fused_ndhwc_rmsnorm_v2 as _rms_fn,
+                    fused_ndhwc_bias_add_inplace as _bias_add_fn,
+                )
                 _skip_tpad0 = layers[2].in_channels >= 512 and (x.shape[3] * x.shape[4]) <= 2048 and layers[2].kernel_size == (3, 3, 3)
                 tpad0 = 0 if _skip_tpad0 else layers[2]._padding[4]
                 x = _rms_fn(x, layers[0].gamma, layers[0].scale, apply_silu=True, t_pad=tpad0)
-                x = layers[2](x, pre_tpad=(tpad0 > 0))
+                _fuse_b0 = (layers[2].bias is not None) and (not _skip_tpad0)
+                x = layers[2](x, pre_tpad=(tpad0 > 0), skip_bias=_fuse_b0)
                 _skip_tpad1 = layers[6].in_channels >= 512 and (x.shape[3] * x.shape[4]) <= 2048 and layers[6].kernel_size == (3, 3, 3)
                 tpad1 = 0 if _skip_tpad1 else layers[6]._padding[4]
-                x = _rms_fn(x, layers[3].gamma, layers[3].scale, apply_silu=True, t_pad=tpad1)
+                x = _rms_fn(x, layers[3].gamma, layers[3].scale, apply_silu=True, t_pad=tpad1, in_bias=(layers[2].bias if _fuse_b0 else None))
                 x = layers[5](x)
-                x = layers[6](x, pre_tpad=(tpad1 > 0))
-                return x + h
+                _fuse_b1 = (layers[6].bias is not None) and (not _skip_tpad1)
+                x = layers[6](x, pre_tpad=(tpad1 > 0), skip_bias=_fuse_b1)
+                return _bias_add_fn(x, layers[6].bias if _fuse_b1 else None, h)
         for layer in self.residual:
             if check_is_instance(layer, CausalConv3d) and feat_cache is not None:
                 idx = feat_idx[0]

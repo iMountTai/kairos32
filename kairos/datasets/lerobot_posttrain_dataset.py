@@ -227,23 +227,72 @@ class _Video:
 
     def __init__(self, path: str):
         self.path = path
+        self._lazy_len = None
         try:
             from decord import VideoReader, cpu
             self._vr = VideoReader(path, ctx=cpu(0), num_threads=1)
             self._frames = None
         except Exception:  # decord missing or codec unsupported (e.g. AV1)
             import av
-            with av.open(path) as c:
-                c.streams.video[0].thread_count = 1
-                self._frames = [f.to_ndarray(format='rgb24') for f in c.decode(video=0)]
             self._vr = None
+            self._frames = None
+            if getattr(torch.version, 'hip', None) is not None:
+                with av.open(path) as c:
+                    st = c.streams.video[0]
+                    nf = int(st.frames)
+                    if nf > 0 and (st.average_rate or st.guessed_rate) and st.time_base:
+                        self._lazy_len = nf
+            if self._lazy_len is None:
+                with av.open(path) as c:
+                    c.streams.video[0].thread_count = 1
+                    self._frames = [f.to_ndarray(format='rgb24') for f in c.decode(video=0)]
 
     def __len__(self):
-        return len(self._vr) if self._vr is not None else len(self._frames)
+        if self._vr is not None:
+            return len(self._vr)
+        if self._lazy_len is not None:
+            return self._lazy_len
+        return len(self._frames)
 
     def get(self, ids):
         if self._vr is not None:
             return self._vr.get_batch(list(ids)).asnumpy()
+        if self._lazy_len is not None:
+            import av
+            ids_list = list(ids)
+            min_i, max_i = min(ids_list), max(ids_list)
+            wanted = set(ids_list)
+            with av.open(self.path) as c:
+                st = c.streams.video[0]
+                st.thread_count = 1
+                tb = st.time_base
+                fps = st.average_rate or st.guessed_rate
+                if min_i > 0 and fps and tb:
+                    target_pts = int(min_i / (fps * tb))
+                    c.seek(target_pts, stream=st, backward=True, any_frame=False)
+                    got = {}
+                    for f in c.decode(st):
+                        if f.pts is None:
+                            break
+                        fi = int(round(float(f.pts * tb * fps)))
+                        if fi in wanted:
+                            got[fi] = f.to_ndarray(format='rgb24')
+                        if fi >= max_i:
+                            break
+                    if len(got) == len(wanted):
+                        return np.stack([got[i] for i in ids_list])
+                c.seek(0)
+                got = {}
+                for idx, f in enumerate(c.decode(st)):
+                    if idx in wanted:
+                        got[idx] = f.to_ndarray(format='rgb24')
+                    if idx >= max_i:
+                        break
+                if len(got) == len(wanted):
+                    return np.stack([got[i] for i in ids_list])
+                c.seek(0)
+                frames = [f.to_ndarray(format='rgb24') for f in c.decode(st)]
+                return np.stack([frames[i] for i in ids_list])
         return np.stack([self._frames[i] for i in ids])
 
 

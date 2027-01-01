@@ -209,6 +209,13 @@ def main():
     dataloader = DataLoader(dataset, sampler=sampler, collate_fn=collate_samples, worker_init_fn=_worker_init, **dl_cfg)
 
     # ------------------------------------------------------------------ model
+    if getattr(torch.version, 'hip', None) is not None:
+        _hcu_mbs = int(tcfg.get('overide_train_micro_batch_size_per_gpu', 0) or dl_cfg.get('batch_size', 0))
+        if _hcu_mbs >= 8:
+            os.environ.setdefault('KAIROS_VLM_KEEP_LAYERS', '12')
+            os.environ.setdefault('KAIROS_VLM_SHARD_GROUPS', '4')
+            os.environ.setdefault('KAIROS_EMA_CPU_OFFLOAD', '0')
+            os.environ.setdefault('KAIROS_PER_SAMPLE_TIMESTEP', '1')
     pipeline = build_model_pipeline(cfg.pipeline)
     model = pipeline.model
     optim_cfg = dict(tcfg.optimizer)
@@ -246,7 +253,7 @@ def main():
             zo['contiguous_gradients'] = False
             zo['reduce_scatter'] = True
             zo['allgather_partitions'] = True
-            zo['reduce_bucket_size'] = 250_000_000 if int(zo.get('stage', 1)) == 1 else 100_000_000
+            zo['reduce_bucket_size'] = 250_000_000
             ds_plugin.deepspeed_config['communication_data_type'] = 'bf16'
             zo['allgather_bucket_size'] = 5_000_000_000
     if model.zero3_training:
@@ -324,7 +331,7 @@ def main():
         dist.barrier()
 
     # ------------------------------------------------------------------ loop
-    defer_finite_check = (getattr(torch.version, 'hip', None) is not None) and (grad_accum > 1)
+    defer_finite_check = (getattr(torch.version, 'hip', None) is not None)
     accelerator.print(f'start training (grad_accum={grad_accum}, defer_finite_check={defer_finite_check})')
     losses = deque(maxlen=1000)
     accum_losses = []
@@ -394,8 +401,9 @@ def main():
         loader = dataloader
         if epoch == start_epoch and skip_batches:
             loader = accelerator.skip_first_batches(dataloader, num_batches=skip_batches)
+        _iter_loader = _HcuAsyncBatchPrefetcher(loader) if getattr(torch.version, 'hip', None) is not None else loader
         t_data = time.time()
-        for data in loader:
+        for data in _iter_loader:
             if step_t0 is None:
                 step_t0 = t_data
             step_data_time += time.time() - t_data
@@ -430,8 +438,11 @@ def main():
                     optimizer.zero_grad(set_to_none=True)
                     if use_ema and ema_update_step > 0 and model_logger.num_steps % ema_update_step == 0:
                         if gpu_ema is not None:
-                            from kairos.commons.hcu_fast_ops import run_on_async_allgather_stream
-                            run_on_async_allgather_stream(gpu_ema.update)
+                            if getattr(gpu_ema, '_cpu_offload', False):
+                                gpu_ema.update()
+                            else:
+                                from kairos.commons.hcu_fast_ops import run_on_async_allgather_stream
+                                run_on_async_allgather_stream(gpu_ema.update)
                         if accelerator.is_main_process and model_logger.ema_state_dict is not None:
                             from kairos.commons.hcu_fast_ops import wait_pending_allgather
                             wait_pending_allgather()
@@ -521,6 +532,65 @@ def main():
                       f"peak_reserved={item['reserved_gib']:.2f} GiB, retries={item.get('retries', 0)}", flush=True)
     metric_logger.close()
 
+
+
+class _HcuAsyncBatchPrefetcher:
+    """1-batch background DataLoader prefetcher with 2-slot pinned uint8 video staging on HCU."""
+    def __init__(self, loader):
+        self._loader = loader
+        self._pin_slots = [None, None, None, None]
+        self._slot = 0
+
+    def __iter__(self):
+        import queue, threading
+        q = queue.Queue(maxsize=1)
+        stop = threading.Event()
+        sentinel = object()
+
+        def _worker():
+            try:
+                for batch in self._loader:
+                    if stop.is_set():
+                        break
+                    if isinstance(batch, dict):
+                        vu8 = batch.get('video_u8', None)
+                        if isinstance(vu8, torch.Tensor) and vu8.device.type == 'cpu' and vu8.dtype == torch.uint8:
+                            s = self._slot
+                            self._slot = (self._slot + 1) & 3
+                            buf = self._pin_slots[s]
+                            if buf is None or buf.shape != vu8.shape:
+                                buf = torch.empty(vu8.shape, dtype=torch.uint8, pin_memory=True)
+                                self._pin_slots[s] = buf
+                            buf.copy_(vu8)
+                            batch['video_u8'] = buf
+                    while not stop.is_set():
+                        try:
+                            q.put((batch, None), timeout=0.1)
+                            break
+                        except queue.Full:
+                            continue
+                if not stop.is_set():
+                    q.put((sentinel, None))
+            except BaseException as exc:
+                q.put((None, exc))
+
+        th = threading.Thread(target=_worker, daemon=True)
+        th.start()
+        try:
+            while True:
+                item, exc = q.get()
+                if exc is not None:
+                    raise exc
+                if item is sentinel:
+                    break
+                yield item
+        finally:
+            stop.set()
+            try:
+                while not q.empty():
+                    q.get_nowait()
+            except Exception:
+                pass
 
 def save_gpu_ema(gpu_ema, accelerator, work_dir, step, check=False):
     """Write step-N-ema.safetensors from the GPU shards (collective; same keys, FP32 and metadata as the CPU EMA)."""

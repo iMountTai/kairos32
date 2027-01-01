@@ -1630,6 +1630,8 @@ def mot_dit_blocks_forward(
             )
             for k, v in t_mod_d.items()
         }
+        from kairos.commons.hcu_gfx936_kernels import pack_cross_attn_context_d
+        context_d = pack_cross_attn_context_d(context_d, dit_d, embed_d, available_dits)
     compile_mode = 'default'
 
     _default_ckpt = '0' if getattr(torch.version, 'hip', None) is not None else ''

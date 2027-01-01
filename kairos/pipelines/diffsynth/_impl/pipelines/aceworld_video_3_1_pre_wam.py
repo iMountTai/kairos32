@@ -2971,6 +2971,16 @@ class WanVideoPipelineACE(BasePipeline):
 
     def preprocess_video(self, videos, torch_dtype=None, device=None, pattern="B C T H W", min_value=-1, max_value=1):
         if isinstance(videos, torch.Tensor) and videos.ndim == 5 and videos.shape[-1] == 3 and pattern == "B C T H W":
+            if getattr(torch.version, 'hip', None) is not None and videos.dtype == torch.uint8:
+                from kairos.commons.hcu_gfx936_kernels import fused_u8_to_bf16_norm
+                out = fused_u8_to_bf16_norm(
+                    videos,
+                    device=torch.device(device or self.device),
+                    dtype=torch_dtype or self.torch_dtype,
+                    min_value=min_value,
+                    max_value=max_value,
+                )
+                return out.permute(0, 4, 1, 2, 3)
             out = videos.to(dtype=torch_dtype or self.torch_dtype, device=device or self.device, non_blocking=True)
             out = out.mul_((max_value - min_value) / 255.0).add_(min_value)
             return out.permute(0, 4, 1, 2, 3)

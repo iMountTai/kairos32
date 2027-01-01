@@ -900,6 +900,13 @@ class CrossAttention(nn.Module):
             )
 
     def forward(self, x: torch.Tensor, y: torch.Tensor, attn_mask=None):
+        if isinstance(attn_mask, tuple) and not self.has_image_input and self.sp_group is None and not self.save:
+            cu_q, cu_k, max_k = attn_mask
+            q = self.norm_q(self.q(x))
+            k = self.norm_k(self.k(y))
+            v = self.v(y)
+            from kairos.commons.hcu_gfx936_kernels import flash_cross_attn_packed
+            return self.o(flash_cross_attn_packed(q, k, v, self.num_heads, cu_q, cu_k, max_k))
         if self.has_image_input:
             img = y[:, :257]
             ctx = y[:, 257:]

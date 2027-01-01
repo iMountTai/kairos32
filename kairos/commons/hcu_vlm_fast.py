@@ -102,7 +102,7 @@ def patch_visual_batched_sdpa(text_encoder) -> None:
 
     def _fast_vis_forward(hidden_states: torch.Tensor, grid_thw: torch.Tensor, **kwargs):
         uhw = getattr(vis, "_hcu_uniform_hw", None)
-        if uhw is None or kwargs:
+        if uhw is None or any(k != 'return_dict' for k in kwargs):
             return orig_forward(hidden_states, grid_thw=grid_thw, **kwargs)
         bsz, gh, gw = uhw
         s_img = gh * gw
@@ -121,6 +121,8 @@ def patch_visual_batched_sdpa(text_encoder) -> None:
         hidden_states = hidden_states + pos_embeds
         if compiled_body[0] is None:
             compiled_body[0] = torch.compile(_UniformVisBody(vis).eval(), mode="default", dynamic=False)
+            if not (dist.is_available() and dist.is_initialized()) or dist.get_rank() == 0:
+                print(f"[VLM-VIS] compiled batched-SDPA active (bsz={bsz}, gh={gh}, gw={gw})", flush=True)
         hidden_states, merged = compiled_body[0](hidden_states, cos, sin, bsz, s_img)
         return BaseModelOutputWithPooling(
             last_hidden_state=hidden_states,
@@ -497,9 +499,11 @@ def fast_qwen_tensor_encode(wrapper, prompt_list, images_u8: torch.Tensor, devic
     _vis_m = getattr(getattr(wrapper.text_encoder, "model", None), "visual", None)
     if _vis_m is not None:
         _vis_m._hcu_uniform_hw = (B, grid_h, grid_w)
+    wrapper._hcu_right_padded = (getattr(wrapper.processor.tokenizer, "padding_side", "right") == "right")
     try:
         hidden_states = wrapper._forward_hidden_states(model_inputs)
     finally:
+        wrapper._hcu_right_padded = False
         if _vis_m is not None:
             _vis_m._hcu_uniform_hw = None
     valid_lens = cpu_attn_mask.sum(dim=1).tolist()
