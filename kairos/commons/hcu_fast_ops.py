@@ -918,7 +918,8 @@ def install():
     global _INSTALLED
     if _INSTALLED or not is_hcu():
         return
-    os.environ.setdefault("TORCH_NCCL_HIGH_PRIORITY", "1")
+    import os as _os
+    _os.environ.setdefault("TORCH_NCCL_HIGH_PRIORITY", "1")
     try:
         import datetime as _dt
         import torch.distributed.constants as _dist_const
