@@ -215,7 +215,7 @@ def main():
             os.environ.setdefault('KAIROS_VLM_KEEP_LAYERS', '12')
             os.environ.setdefault('KAIROS_VLM_SHARD_GROUPS', '4')
             os.environ.setdefault('KAIROS_EMA_CPU_OFFLOAD', '0')
-            os.environ.setdefault('KAIROS_PER_SAMPLE_TIMESTEP', '1')
+            os.environ.setdefault('KAIROS_TIMESTEP_GROUP_SIZE', '2')
     pipeline = build_model_pipeline(cfg.pipeline)
     model = pipeline.model
     optim_cfg = dict(tcfg.optimizer)

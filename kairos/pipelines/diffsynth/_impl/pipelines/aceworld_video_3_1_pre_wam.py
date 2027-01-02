@@ -715,7 +715,20 @@ class WanVideoPipelineACE(BasePipeline):
             if self.timestep_seed:
                 print(f'{dist.get_rank()} || using timestep seed : {self.timestep_seed}')
                 self.timestep_rng.manual_seed(self.timestep_seed)            
-        per_sample_ts = os.environ.get('KAIROS_PER_SAMPLE_TIMESTEP', '0') == '1' and bs > 1
+        _ts_grp_env = os.environ.get('KAIROS_TIMESTEP_GROUP_SIZE', '').strip()
+        if _ts_grp_env:
+            ts_group = max(1, int(_ts_grp_env))
+        elif os.environ.get('KAIROS_PER_SAMPLE_TIMESTEP', '0') == '1':
+            ts_group = 1
+        else:
+            ts_group = 0
+        per_sample_ts = (ts_group > 0) and (bs > ts_group)
+        if per_sample_ts and not getattr(self, '_logged_ts_group', False):
+            self._logged_ts_group = True
+            if not dist.is_initialized() or dist.get_rank() == 0:
+                _ng = (bs + ts_group - 1) // ts_group
+                _ws = dist.get_world_size() if dist.is_initialized() else 1
+                print(f'[HCU-TS] timestep_group_size={ts_group} (bs={bs}, {_ng} groups/rank, {_ng * _ws} groups/step)', flush=True)
         simple_wam = getattr(self, 'simple_wam_cfg', None) or normalize_simple_wam_cfg()
         simple_wam_active = simple_wam['enabled'] and inputs.get("robot_action", None) is not None
         self._simple_wam_pure_step = None
@@ -725,7 +738,13 @@ class WanVideoPipelineACE(BasePipeline):
         timesteps_dev, _, _ = self.scheduler._get_schedule_on_device(self.device)
 
         if per_sample_ts:
-            timestep_id = torch.randint(min_timestep_boundary, max_timestep_boundary, (bs,), generator=self.timestep_rng)
+            if ts_group == 1:
+                timestep_id = torch.randint(min_timestep_boundary, max_timestep_boundary, (bs,), generator=self.timestep_rng)
+            else:
+                _n_grp = (bs + ts_group - 1) // ts_group
+                timestep_id = torch.randint(
+                    min_timestep_boundary, max_timestep_boundary, (_n_grp,), generator=self.timestep_rng
+                ).repeat_interleave(ts_group)[:bs]
             base_timestep = timesteps_dev.index_select(0, timestep_id.to(self.device)).to(dtype=self.torch_dtype)
             if simple_wam_active:
                 pure_cpu = torch.rand(bs, generator=self.timestep_rng) < simple_wam['pure_noise_prob']
@@ -793,6 +812,12 @@ class WanVideoPipelineACE(BasePipeline):
                 if getattr(self, 'action_timestep_id_follow_video', False):
                     # reuse the video timestep index so both streams denoise in step
                     timestep_id_action = timestep_id
+                elif per_sample_ts and ts_group > 1:
+                    _n_grp = (bs + ts_group - 1) // ts_group
+                    timestep_id_action = torch.randint(
+                        min_timestep_boundary_action, max_timestep_boundary_action,
+                        (_n_grp,), generator=self.timestep_rng
+                    ).repeat_interleave(ts_group)[:bs]
                 else:
                     timestep_id_action = torch.randint(
                         min_timestep_boundary_action, max_timestep_boundary_action,

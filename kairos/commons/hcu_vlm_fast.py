@@ -114,7 +114,7 @@ def patch_visual_batched_sdpa(text_encoder) -> None:
             pos_embeds = vis.fast_pos_embed_interpolate(grid_thw).to(dtype=hidden_states.dtype)
             rot = vis.rot_pos_emb(grid_thw).reshape(total_s, -1)
             emb = torch.cat((rot, rot), dim=-1)
-            cached = (pos_embeds, emb.cos().to(dtype=hidden_states.dtype), emb.sin().to(dtype=hidden_states.dtype))
+            cached = (pos_embeds, emb.cos(), emb.sin())
             if len(pos_rot_cache) < 16:
                 pos_rot_cache[cache_key] = cached
         pos_embeds, cos, sin = cached
